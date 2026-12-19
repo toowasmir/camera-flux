@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-m 'not gpu and not blender'"
+markers = [
+    "gpu: needs the GPU and the model weights",
+    "blender: starts Blender in background mode",
+]

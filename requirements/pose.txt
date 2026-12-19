@@ -1,0 +1,56 @@
+# Dependencies for camera_flux.pose (NVIDIA GEM-X native77 body motion + SOMA-X v0.3.3).
+# Leave out rendering (open3d), benchmark (smplx), train/eval, and ViPE extras.
+#
+# Install together with torch.txt and base.txt using uv:
+#   uv pip install --python .venv\Scripts\python.exe -r requirements/torch.txt -r requirements/base.txt -r requirements/pose.txt --index-strategy unsafe-best-match
+#
+# All packages ship prebuilt win_amd64 wheels for Python 3.12 (no compiler needed).
+# GEM-X itself is pure Python, pinned to an exact commit.
+
+gem @ git+https://github.com/NVlabs/GEM-X.git@4aef1452e5df171deff4f293c08e643eb450981e
+
+# Direct GEM-X + video-extra pins (onnxruntime-gpu replaces onnxruntime so
+# YOLOX runs on CUDA using torch's bundled CUDA 13 / cuDNN 9 DLLs).
+einops==0.8.2
+omegaconf==2.3.1
+onnxruntime-gpu==1.32.0
+packaging==26.4
+py-soma-x==0.3.3
+scipy==1.18.1
+transformers==5.3.0
+
+# Transitive pins (resolved with torch.txt and base.txt on Windows Python 3.12)
+annotated-doc==0.0.7
+annotated-types==0.8.0
+antlr4-python3-runtime==4.9.3
+anyio==4.16.0
+certifi==2026.11.20
+cholespy==2.2.0
+click==8.5.1
+colorama==0.4.6
+flatbuffers==26.12.11
+h11==0.16.0
+hf-xet==1.8.2
+httpcore==1.0.9
+httpx==0.29.0
+huggingface-hub==1.33.0
+idna==3.22
+markdown-it-py==4.4.0
+mdurl==0.1.2
+protobuf==7.37.1
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.0
+pyyaml==6.0.5
+regex==2026.12.10
+rich==15.0.0
+rtree==1.4.1
+safetensors==0.8.0
+shellingham==1.5.4
+tokenizers==0.22.2
+tqdm==4.70.2
+trimesh==5.2.5
+typer==0.29.5
+typing-inspection==0.4.5
+usd-core==26.11
+warp-lang==1.20.1

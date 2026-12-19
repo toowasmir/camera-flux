@@ -1,0 +1,8 @@
+# Matte module dependencies (SAM 2.1 Base+ and optional ViTMatte-S via transformers).
+# Install alongside requirements/torch.txt and requirements/base.txt.
+# Compatible with transformers==5.3.0 (also pinned by the pose module).
+# Do NOT install the unrelated third-party PyPI `sam2` package.
+transformers==5.3.0
+huggingface-hub==1.33.0
+safetensors==0.8.0
+tokenizers==0.22.2

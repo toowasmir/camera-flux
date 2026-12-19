@@ -1,0 +1,56 @@
+camera-flux
+Copyright 2026 The camera-flux authors
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Model weights are never bundled or redistributed in this repository. They are
+downloaded by the user directly from their upstream sources and carry their own
+licences (see licenses/ and THIRD_PARTY.md).
+
+Built with DINOv3.
+
+------------------------------------------------------------------------------
+Third-party notices for user-downloaded model weights and upstream components
+------------------------------------------------------------------------------
+
+NVIDIA GEM-X weights (nvidia/GEM-X)
+  Licensed by NVIDIA Corporation under the NVIDIA Open Model License.
+  Full text: licenses/NVIDIA-Open-Model-License.txt
+
+  body_s240000.ckpt and vitpose.pth were initialized from Meta's SAM 3D Body
+  (DINOv3 backbone). This project treats both files as governed by:
+    - NVIDIA Open Model License (licenses/NVIDIA-Open-Model-License.txt)
+    - Meta SAM License (licenses/SAM-License.txt)
+    - Meta DINOv3 License (licenses/DINOv3-License-website.txt and
+      licenses/DINOv3-License-github.txt)
+
+  Under the SAM License and DINOv3 License, military, warfare, nuclear,
+  espionage, guns/illegal weapons, ITAR-controlled, and reverse-engineering
+  uses are prohibited.
+
+NVIDIA GEM-X code (NVlabs/GEM-X)
+  Licensed under Apache-2.0 with separately licensed components documented in
+  licenses/GEM-X-ATTRIBUTIONS.md and licenses/OpenMDW-1.1.txt.
+
+NVIDIA SOMA-X (nvidia/SOMA-X, py-soma-x)
+  Licensed under Apache-2.0 (licenses/Apache-2.0.txt).
+  SMPL-Body was used for character animation courtesy of the Max Planck
+  Institute for Intelligent Systems.
+
+Megvii YOLOX (yolox_x.onnx)
+  Licensed under Apache-2.0 (licenses/Apache-2.0.txt).
+
+Meta SAM 2.1 (facebook/sam2.1-hiera-base-plus)
+  Licensed under Apache-2.0 (licenses/Apache-2.0.txt).
+
+ViTMatte-S (hustvl/vitmatte-small-composition-1k, optional --refiner vitmatte)
+  Tagged Apache-2.0 on Hugging Face. Its training data (Adobe Image Matting
+  Dataset) has disputed commercial-use terms; check them before commercial use.
+
+OpenCV (opencv-python-headless)
+  This software uses libraries from the FFmpeg project under the LGPLv2.1
+  (bundled inside opencv-python-headless wheels installed by the user).
+
+Blender (optional external subprocess for FBX export)
+  Not bundled or imported in-process. Blender is licensed under the GNU GPL
+  (v2+ / v3) and must be installed separately by the user.

@@ -1,0 +1,308 @@
+"""Blender discovery and headless FBX export runner."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+
+from camera_flux.export._io import cleanup_temp, create_exclusive_temp, ensure_parent_dir, replace_atomic
+from camera_flux.export.bvh import write_bvh
+from camera_flux.types import Camera, CameraFluxError, Motion
+
+MIN_BLENDER_VERSION = (4, 5, 0)
+_DEFAULT_TIMEOUT_S = 180.0
+_VERSION_TIMEOUT_S = 15.0
+_VERSION_RE = re.compile(r"Blender\s+(\d+)\.(\d+)(?:\.(\d+))?")
+_SCRIPT_PATH = Path(__file__).resolve().parents[2] / "blender" / "export_fbx.py"
+
+
+def _subprocess_creationflags() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
+
+
+def _format_version(version: tuple[int, int, int]) -> str:
+    return f"{version[0]}.{version[1]}.{version[2]}"
+
+
+def _blender_version(executable: Path) -> tuple[int, int, int] | None:
+    """Return ``(major, minor, patch)`` reported by ``executable --version``, or None."""
+    try:
+        proc = subprocess.run(
+            [str(executable), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_VERSION_TIMEOUT_S,
+            check=False,
+            creationflags=_subprocess_creationflags(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    output = f"{proc.stdout}\n{proc.stderr}"
+    match = _VERSION_RE.search(output)
+    if match is None:
+        return None
+
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def _standard_blender_paths(platform: str, env: Mapping[str, str], home: Path) -> list[Path]:
+    """Return usual Blender executable install paths for ``platform``."""
+    paths: list[Path] = []
+    if platform == "win32":
+        roots = [
+            env.get("ProgramFiles"),
+            env.get("ProgramFiles(x86)"),
+        ]
+        for root in roots:
+            if not root:
+                continue
+            foundation = Path(root) / "Blender Foundation"
+            if foundation.is_dir():
+                paths.extend(foundation.glob("Blender*/blender.exe"))
+            steam = Path(root) / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe"
+            if steam.is_file():
+                paths.append(steam)
+
+        local_app_data = env.get("LOCALAPPDATA")
+        if local_app_data:
+            foundation = Path(local_app_data) / "Programs" / "Blender Foundation"
+            if foundation.is_dir():
+                paths.extend(foundation.glob("Blender*/blender.exe"))
+    elif platform == "darwin":
+        for apps in (Path("/Applications"), home / "Applications"):
+            if apps.is_dir():
+                paths.extend(apps.glob("Blender*.app/Contents/MacOS/Blender"))
+    else:
+        for fixed in (Path("/usr/bin/blender"), Path("/usr/local/bin/blender"), Path("/snap/bin/blender")):
+            paths.append(fixed)
+        for base in (Path("/opt"), Path("/usr/local")):
+            if base.is_dir():
+                paths.extend(base.glob("blender*/blender"))
+    return paths
+
+
+def _path_blenders(env: Mapping[str, str]) -> list[Path]:
+    """Search PATH entries for ``blender`` without Windows' implicit CWD lookup."""
+    path_env = env.get("PATH", "")
+    if not path_env:
+        return []
+
+    cwd = Path.cwd().resolve()
+    cwd_key = str(cwd).lower() if sys.platform == "win32" else str(cwd)
+
+    if sys.platform == "win32":
+        pathext = env.get("PATHEXT", ".EXE;.CMD;.BAT;.COM")
+        exts = [ext for ext in pathext.split(os.pathsep) if ext]
+        if not any(ext.lower() == ".exe" for ext in exts):
+            exts.insert(0, ".exe")
+    else:
+        exts = [""]
+
+    found: list[Path] = []
+    for raw_entry in path_env.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry or entry == ".":
+            continue
+        dir_path = Path(entry)
+        if not dir_path.is_absolute():
+            continue
+        try:
+            resolved_dir = dir_path.resolve()
+        except OSError:
+            continue
+        dir_key = str(resolved_dir).lower() if sys.platform == "win32" else str(resolved_dir)
+        if dir_key == cwd_key:
+            continue
+        for ext in exts:
+            candidate = resolved_dir / f"blender{ext}"
+            if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+                found.append(candidate)
+    return found
+
+
+def find_blender(explicit: Path | None = None) -> Path | None:
+    """Locate Blender 4.5 or newer.
+
+    Search order: ``explicit``, ``PATH``, then standard install folders on
+    Windows, macOS, and Linux. Returns the newest version >= 4.5, or ``None``.
+    Raises ``CameraFluxError`` if ``explicit`` is missing, unreadable, or < 4.5.
+    """
+    if explicit is not None:
+        exe = Path(explicit)
+        if not exe.is_file():
+            raise CameraFluxError(
+                f"Blender executable not found: {exe}. Install Blender 4.5 or newer or check the path."
+            )
+        version = _blender_version(exe)
+        if version is None:
+            raise CameraFluxError(
+                f"Could not determine Blender version from {exe}. Make sure it is a valid Blender 4.5+ executable."
+            )
+        if version < MIN_BLENDER_VERSION:
+            raise CameraFluxError(
+                f"Blender {_format_version(version)} at {exe} is too old. Install Blender 4.5 or newer."
+            )
+        return exe.resolve()
+
+    candidates: list[Path] = []
+    candidates.extend(_path_blenders(os.environ))
+    candidates.extend(_standard_blender_paths(sys.platform, os.environ, Path.home()))
+
+    seen: set[str] = set()
+    best_path: Path | None = None
+    best_version: tuple[int, int, int] | None = None
+
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        key = str(resolved).lower() if sys.platform == "win32" else str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        version = _blender_version(resolved)
+        if version is None or version < MIN_BLENDER_VERSION:
+            continue
+        if best_version is None or version > best_version:
+            best_version = version
+            best_path = resolved
+
+    return best_path
+
+
+def _extract_error_tail(stdout: str, stderr: str, max_lines: int = 25) -> str:
+    combined = "\n".join(part for part in (stderr.strip(), stdout.strip()) if part)
+    if not combined:
+        return "(no output from Blender)"
+    lines = [line for line in combined.splitlines() if line.strip()]
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    return "\n".join(lines)
+
+
+def _validate_camera(camera: Camera) -> None:
+    fx = float(camera.intrinsics[0, 0])
+    fy = float(camera.intrinsics[1, 1])
+    cx = float(camera.intrinsics[0, 2])
+    cy = float(camera.intrinsics[1, 2])
+    if fx <= 0.0 or fy <= 0.0 or cx <= 0.0 or cy <= 0.0:
+        raise CameraFluxError(
+            f"Camera intrinsics must have positive focal lengths and principal point (got fx={fx}, fy={fy}, cx={cx}, cy={cy})."
+        )
+
+
+def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None:
+    """Export ``motion`` and static ``camera`` to an FBX file via Blender subprocess."""
+    out_path = Path(path)
+    blender_exe = Path(blender)
+    if not blender_exe.is_file():
+        raise CameraFluxError(
+            f"Blender executable not found: {blender_exe}. Install Blender 4.5 or newer."
+        )
+    if not _SCRIPT_PATH.is_file():
+        raise CameraFluxError(f"Blender export script not found: {_SCRIPT_PATH}.")
+    _validate_camera(camera)
+
+    ensure_parent_dir(out_path)
+    tmp_fbx: Path | None = create_exclusive_temp(out_path, suffix=".fbx")
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="camera_flux_fbx_") as work_str:
+            work_dir = Path(work_str)
+            bvh_path = work_dir / "motion.bvh"
+            job_path = work_dir / "job.json"
+            sentinel_path = work_dir / "ok.txt"
+
+            write_bvh(motion, bvh_path)
+
+            job = {
+                "bvh_path": str(bvh_path),
+                "fbx_path": str(tmp_fbx),
+                "sentinel_path": str(sentinel_path),
+                "fps": float(motion.fps),
+                "frame_count": int(len(motion.rotations)),
+                "camera": {
+                    "intrinsics": [[float(v) for v in row] for row in camera.intrinsics],
+                    "rotation": [[float(v) for v in row] for row in camera.rotation],
+                    "position": [float(v) for v in camera.position],
+                },
+            }
+            try:
+                job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
+                    raise CameraFluxError(
+                        f"Disk is full while writing Blender job file in {work_dir}. "
+                        "Free up disk space and try again."
+                    ) from exc
+                raise CameraFluxError(
+                    f"Could not write Blender job file {job_path}: {exc}. "
+                    "Check free disk space and permissions."
+                ) from exc
+
+            cmd = [
+                str(blender_exe),
+                "--background",
+                "--factory-startup",
+                "--offline-mode",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(_SCRIPT_PATH),
+                "--",
+                str(job_path),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=_DEFAULT_TIMEOUT_S,
+                    check=False,
+                    creationflags=_subprocess_creationflags(),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CameraFluxError(
+                    f"Blender FBX export timed out after {_DEFAULT_TIMEOUT_S:.0f} seconds."
+                ) from exc
+            except OSError as exc:
+                raise CameraFluxError(
+                    f"Could not start Blender at {blender_exe}: {exc}."
+                ) from exc
+
+            ok_marker = sentinel_path.is_file() and sentinel_path.read_text(encoding="utf-8").strip() == "OK"
+            if proc.returncode != 0 or not ok_marker or not tmp_fbx.is_file() or tmp_fbx.stat().st_size == 0:
+                detail = _extract_error_tail(proc.stdout, proc.stderr)
+                raise CameraFluxError(
+                    f"Blender FBX export failed (exit code {proc.returncode}):\n{detail}"
+                )
+
+            replace_atomic(tmp_fbx, out_path)
+            tmp_fbx = None
+    finally:
+        cleanup_temp(tmp_fbx)

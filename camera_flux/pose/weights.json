@@ -1,0 +1,79 @@
+[
+  {
+    "path": "gem-x/body_config.json",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/body_config.json",
+    "sha256": "61c29c72b93f88789ecb7beb21c526c78e92e24ffbce91d91e51984272b26368",
+    "size": 1086,
+    "licence": "NVIDIA Open Model License"
+  },
+  {
+    "path": "gem-x/body_video_native77.yaml",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/body_video_native77.yaml",
+    "sha256": "796a306aca61e0c928888a23d74996740795bfa7cd1735bdc184d1e5274a02d7",
+    "size": 1286,
+    "licence": "NVIDIA Open Model License"
+  },
+  {
+    "path": "gem-x/motion_native77.yaml",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/motion_native77.yaml",
+    "sha256": "5d5dff8ee849d3bcf53c28ce60340114980fe59062fa427c1f343655849cad8d",
+    "size": 823,
+    "licence": "NVIDIA Open Model License"
+  },
+  {
+    "path": "gem-x/motion_stats_raw.npz",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/motion_stats_raw.npz",
+    "sha256": "b7719b634e0fc1f001005605d117d77448c8d4a110923149df58529c68112ed6",
+    "size": 21320,
+    "licence": "NVIDIA Open Model License"
+  },
+  {
+    "path": "gem-x/motion_native77_e774_s292175.ckpt",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/motion_native77_e774_s292175.ckpt",
+    "sha256": "c7790f4587e518bcea40cb8281c9be2233d37f6caa668835462542760dcf82aa",
+    "size": 187134331,
+    "licence": "NVIDIA Open Model License"
+  },
+  {
+    "path": "gem-x/vitpose.pth",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/vitpose.pth",
+    "sha256": "8e3eec71dbd6bb745eba8c6debe3e4b97bcfd1d01f300099f2eedf50b9a80c8e",
+    "size": 3388483384,
+    "licence": "NVIDIA Open Model License, SAM License, DINOv3 License"
+  },
+  {
+    "path": "gem-x/body_s240000.ckpt",
+    "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/body_s240000.ckpt",
+    "sha256": "e244d27f2834eb6382c5f6b9cbf2a38681b685514a1b2e86f8f3d2592d614959",
+    "size": 3538753341,
+    "licence": "NVIDIA Open Model License, SAM License, DINOv3 License"
+  },
+  {
+    "path": "soma-x/SOMA_neutral.npz",
+    "url": "https://huggingface.co/nvidia/SOMA-X/resolve/d281db2d01553f7230c56e764cec00fe27ef23f7/SOMA_neutral.npz",
+    "sha256": "5829af4a5333abdba5ad449360b868faacee99d395971e62f35c0e7169432b63",
+    "size": 26608121,
+    "licence": "Apache-2.0"
+  },
+  {
+    "path": "soma-x/SOMA_template_rig.usda",
+    "url": "https://huggingface.co/nvidia/SOMA-X/resolve/d281db2d01553f7230c56e764cec00fe27ef23f7/SOMA_template_rig.usda",
+    "sha256": "a952cb7bdf4ccd801e355d53122d395b985b69d0d9181439edad5081bb171856",
+    "size": 28306038,
+    "licence": "Apache-2.0"
+  },
+  {
+    "path": "soma-x/SOMA_procedural_transforms.json",
+    "url": "https://huggingface.co/nvidia/SOMA-X/resolve/d281db2d01553f7230c56e764cec00fe27ef23f7/SOMA_procedural_transforms.json",
+    "sha256": "9853e19ab51625ffaa7d9e7ccf0e443272c2740837604e6bacd66604e8edf509",
+    "size": 20045,
+    "licence": "Apache-2.0"
+  },
+  {
+    "path": "yolox/yolox_x.onnx",
+    "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_x.onnx",
+    "sha256": "c892d7aaf1c4746d8a4d675bec669a4db4f434b4ee1efb654bc9b353379c7c55",
+    "size": 396142663,
+    "licence": "Apache-2.0"
+  }
+]
