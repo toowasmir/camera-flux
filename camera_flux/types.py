@@ -145,3 +145,9 @@ class PoseResult:
     motion: Motion
     track: ActorTrack
     camera: Camera
+    # (T, J) in [0, 1], on the clip's timeline: how well each joint was seen in the picture. None if unknown.
+    confidence: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.confidence is not None:
+            _expect("confidence", self.confidence, self.motion.rotations.shape[:2])

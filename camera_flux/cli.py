@@ -11,11 +11,16 @@ import argparse
 import contextlib
 import errno
 import importlib.util
+import io
+import json
 import math
 import os
+import secrets
 import shutil
+import signal
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import warnings
@@ -25,7 +30,18 @@ from typing import Sequence, TextIO
 BLENDER_DOWNLOAD_URL = "https://www.blender.org/download/"
 MIN_PYTHON_VERSION = (3, 12)
 MIN_FREE_VRAM_BYTES = 6 * 1024**3  # 6 GiB free GPU memory minimum
-OUTPUT_FILENAMES = ("motion.bvh", "camera.json", "motion.fbx", "mask.mp4")
+OUTPUT_FILENAMES = (
+    "motion.bvh",
+    "camera.json",
+    "motion.fbx",
+    "mask.mp4",
+    "plan.json",
+    "motion_edited.bvh",
+    "motion_edited.fbx",
+)
+AI_PROVIDERS = ("local", "chatgpt", "openai", "gemini", "claude")
+SHEETS_DIRNAME = "ai_sheets"
+_CAMERA_MODES = {"auto": "auto", "still": "static", "moving": "background"}
 # Conservative MJPG working-video estimate (bytes per pixel per frame) plus output headroom.
 _WORK_BYTES_PER_PIXEL_FRAME = 0.35
 _WORK_HEADROOM_BYTES = 64 * 1024**2
@@ -160,9 +176,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Duration to process in seconds.",
     )
     parser.add_argument(
+        "--camera",
+        choices=tuple(_CAMERA_MODES),
+        default="auto",
+        help="Whether the camera stood still while filming (default: auto, measured from the picture).",
+    )
+    parser.add_argument(
         "--handheld",
+        dest="camera",
+        action="store_const",
+        const="moving",
+        help="Same as --camera moving.",
+    )
+    parser.add_argument(
+        "--no-fill",
         action="store_true",
-        help="Track background motion for handheld camera clips.",
+        help="Do not let the motion model fill in legs that the picture did not show.",
+    )
+    parser.add_argument("--request", default=None, help="What should be different (needs --ai).")
+    parser.add_argument(
+        "--ai",
+        choices=tuple(AI_PROVIDERS),
+        default=None,
+        help="Let a vision model look at a few pictures of the video. Asks before sending them.",
+    )
+    parser.add_argument(
+        "--ai-url",
+        default=None,
+        help="Address of the model server for --ai local (default: Ollama on this PC).",
+    )
+    parser.add_argument(
+        "--plan",
+        type=Path,
+        default=None,
+        help="Use a plan.json made earlier. Sends nothing.",
     )
     parser.add_argument(
         "--focal-mm",
@@ -191,6 +238,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug",
         action="store_true",
         help="Show full traceback on unexpected errors.",
+    )
+    parser.add_argument(
+        "--progress-json",
+        action="store_true",
+        help="Emit machine-readable JSON progress lines on standard output.",
+    )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Also write preview.mp4 and preview.json into .preview/ of the output folder.",
     )
     return parser
 
@@ -365,7 +422,122 @@ def _check_gpu() -> None:
         )
 
 
-def _report_stale_outputs(output_dir: Path | None, written: Sequence[Path]) -> None:
+class _JsonEmitter:
+    """Thread-safe JSON-lines emitter writing strictly to the original stdout."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._last_progress: dict[int, float] = {}
+
+    def emit(self, event: dict[str, object]) -> None:
+        line = json.dumps(event, ensure_ascii=True) + "\n"
+        with self._lock:
+            self._stream.write(line)
+            self._stream.flush()
+
+    def stage(self, stage: int) -> None:
+        self._last_progress.pop(stage, None)
+        self.emit({"event": "stage", "stage": int(stage)})
+
+    def progress(self, stage: int, done: int, total: int, *, force: bool = False) -> None:
+        now = time.monotonic()
+        last = self._last_progress.get(stage, 0.0)
+        if not force and total > 0 and done < total and now - last < 0.25:
+            return
+        self._last_progress[stage] = now
+        self.emit({"event": "progress", "stage": int(stage), "done": int(done), "total": int(total)})
+
+    def warning(self, text: str) -> None:
+        self.emit({"event": "warning", "text": str(text)})
+
+    def error(self, text: str) -> None:
+        self.emit({"event": "error", "text": str(text)})
+
+    def done(
+        self,
+        files: Sequence[Path],
+        frames: int,
+        *,
+        edited_frames: int | None = None,
+        quality: float | None = None,
+    ) -> None:
+        event: dict[str, object] = {"event": "done", "files": [p.name for p in files], "frames": int(frames)}
+        if edited_frames is not None:
+            event["edited_frames"] = int(edited_frames)
+        if quality is not None:
+            event["quality"] = quality
+        self.emit(event)
+
+
+@contextlib.contextmanager
+def _redirect_stdout_to_stderr():
+    """Send Python and native fd-1 stdout to stderr so --progress-json owns stdout."""
+    orig_stdout = sys.stdout
+    saved_fd1: int | None = None
+    try:
+        orig_stdout.flush()
+    except Exception:
+        pass
+
+    try:
+        stderr_fd = sys.stderr.fileno()
+        stdout_fd = orig_stdout.fileno()
+        saved_fd1 = os.dup(stdout_fd)
+        os.dup2(stderr_fd, stdout_fd)
+        json_fd = saved_fd1
+        json_stream: TextIO = io.TextIOWrapper(
+            os.fdopen(json_fd, "wb", closefd=False),
+            encoding="ascii",
+            errors="replace",
+            line_buffering=True,
+        )
+        owns_wrapper = True
+    except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+        json_stream = orig_stdout
+        owns_wrapper = False
+
+    sys.stdout = sys.stderr
+    try:
+        yield _JsonEmitter(json_stream)
+    finally:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        sys.stdout = orig_stdout
+        if owns_wrapper:
+            try:
+                json_stream.flush()
+                json_stream.close()
+            except Exception:
+                pass
+        if saved_fd1 is not None:
+            try:
+                os.dup2(saved_fd1, orig_stdout.fileno())
+            except Exception:
+                pass
+            try:
+                os.close(saved_fd1)
+            except Exception:
+                pass
+
+
+def _install_sigbreak_handler() -> None:
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is None:
+        return
+    try:
+        signal.signal(sigbreak, signal.default_int_handler)
+    except (OSError, ValueError):
+        pass
+
+
+def _report_stale_outputs(
+    output_dir: Path | None,
+    written: Sequence[Path],
+    emitter: _JsonEmitter | None = None,
+) -> None:
     if output_dir is None:
         return
     written_names = {p.name for p in written}
@@ -376,6 +548,9 @@ def _report_stale_outputs(output_dir: Path | None, written: Sequence[Path]) -> N
     ]
     if not stale:
         return
+    if emitter is not None:
+        names = ", ".join(p.name for p in stale)
+        emitter.warning(f"These files in {output_dir} are from an earlier run and were kept: {names}")
     _safe_write(
         f"Note: these files in {output_dir} are from an earlier run and were kept:",
         stream=sys.stderr,
@@ -403,12 +578,14 @@ def _is_our_warning(filename: str) -> bool:
 
 
 @contextlib.contextmanager
-def _plain_warnings():
+def _plain_warnings(emitter: _JsonEmitter | None = None):
     """Print ``UserWarning`` from our own modules as ``Warning: ...`` without source paths."""
     orig_showwarning = warnings.showwarning
 
     def showwarning(message, category, filename, lineno, file=None, line=None):
         if issubclass(category, UserWarning) and _is_our_warning(str(filename)):
+            if emitter is not None:
+                emitter.warning(str(message))
             _safe_write(f"Warning: {message}", stream=sys.stderr if file is None else file)
             return
         orig_showwarning(message, category, filename, lineno, file=file, line=line)
@@ -491,11 +668,127 @@ def _is_disk_full_error(exc: BaseException) -> bool:
     return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
 
 
+def _check_ai_args(args: argparse.Namespace, emitter: _JsonEmitter | None):
+    """Fail before any heavy work when the AI options cannot work. Returns the provider, or None."""
+    from camera_flux.types import CameraFluxError
+
+    if args.plan is not None and args.ai is not None:
+        raise CameraFluxError("Use either --plan (sends nothing) or --ai, not both.")
+    if args.request and args.ai is None:
+        raise CameraFluxError("--request needs --ai, so that a model can read what you wrote.")
+    if args.ai_url and args.ai != "local":
+        raise CameraFluxError("--ai-url is only for --ai local.")
+    if args.ai is None:
+        return None
+    # The window answers the question through standard input; a person needs a terminal.
+    if emitter is None and not sys.stdin.isatty():
+        raise CameraFluxError(
+            "--ai asks before it sends pictures, and there is no interactive terminal to answer in. "
+            "Run it in a terminal, or use --plan with a plan made earlier."
+        )
+    from camera_flux import understand
+
+    provider = understand.get_provider(args.ai, base_url=args.ai_url)
+    if args.ai != "local":
+        from camera_flux.understand import credentials
+
+        ready = credentials.status().get(args.ai)
+        if not (ready.get("ready") if isinstance(ready, dict) else ready):
+            raise CameraFluxError(
+                f"{provider.label} is not set up yet. Start camera-flux.bat and set it up "
+                "under 'What should be different?'."
+            )
+    return provider
+
+
+def _read_plan_file(path: Path) -> object:
+    """The content of a ``plan.json``; it is checked once the length of the motion is known."""
+    from camera_flux.types import CameraFluxError
+
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise CameraFluxError(
+            f"Cannot read the plan {path} ({type(exc).__name__}: {exc}). "
+            "Pass a plan.json written by camera-flux."
+        ) from exc
+
+
+def _ask_consent(name: str, provider, sheets: list[Path], emitter: _JsonEmitter | None) -> bool:
+    if emitter is not None:
+        question = secrets.token_hex(8)  # the answer must name it, so it cannot meet another question
+        emitter.emit(
+            {
+                "event": "consent",
+                "id": question,
+                "provider": name,
+                "label": provider.label,
+                "destination": provider.destination,
+                "sheets": [p.name for p in sheets],
+            }
+        )
+        return sys.stdin is not None and sys.stdin.readline().strip() == f"yes {question}"
+    target = f"{provider.label} ({provider.destination})"
+    _safe_write(f"\n{len(sheets)} picture sheet(s) of your video would go to {target}.")
+    _safe_write(f"Look at them first: {sheets[0].parent if sheets else '-'}")
+    _safe_write("Your request and a few measured numbers go with them; no file name, path or sound.")
+    try:
+        answer = input(f"Send these pictures to {provider.label}? [y/N]: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _log_failure(exc: Exception, *, message: bool = True) -> str:
+    """Where an optional step broke goes to the log; returns the cause in a few words.
+
+    Without ``message`` the text of an unexpected error is left out: it could quote a key.
+    """
+    from camera_flux.types import CameraFluxError
+
+    if isinstance(exc, CameraFluxError):
+        return str(exc)
+    cause = f"{type(exc).__name__}: {exc}" if message else type(exc).__name__
+    _safe_write("".join(traceback.format_tb(exc.__traceback__)) + cause, stream=sys.stderr)
+    return cause
+
+
+def _ask_ai(args: argparse.Namespace, provider, clip, pose_result, output_dir: Path, emitter, warn):
+    """Return the model's plan, or None when the user declines or the model cannot be asked."""
+    try:
+        from camera_flux import understand
+
+        pictures = understand.make_sheets(clip, pose_result.track)
+        folder = output_dir / SHEETS_DIRNAME
+        folder.mkdir(exist_ok=True)
+        for old in folder.glob("sheet_*.jpg"):
+            old.unlink(missing_ok=True)
+        sheets = []
+        for number, picture in enumerate(pictures, 1):
+            sheets.append(folder / f"sheet_{number:02d}.jpg")
+            sheets[-1].write_bytes(picture)
+        if not _ask_consent(args.ai, provider, sheets, emitter):
+            _safe_write("Nothing was sent. Continuing without AI.")
+            return None
+        _safe_write(f"      Waiting for the answer of {provider.label}...")
+        return understand.ask(pictures, pose_result.motion, args.request or "", provider)
+    except Exception as exc:  # an optional step never costs the result; Ctrl+C is not an Exception
+        warn(f"The AI could not be used ({_log_failure(exc, message=False)}). Continuing without it.")
+        return None
+
+
 def _run_pipeline(
     args: argparse.Namespace,
     state: dict[str, object],
-) -> tuple[list[Path], str | None]:
+    emitter: _JsonEmitter | None = None,
+) -> tuple[list[Path], str | None, int]:
     from camera_flux.types import CameraFluxError
+
+    def warn(text: str, *, to_stderr: bool = False) -> None:
+        if emitter is not None:
+            emitter.warning(text)
+        stream = sys.stderr if (emitter is not None or to_stderr) else sys.stdout
+        _safe_write(f"Warning: {text}", stream=stream)
 
     _configure_offline_env()
     total_start = time.monotonic()
@@ -505,10 +798,13 @@ def _run_pipeline(
     state["output_dir"] = output_dir
 
     if args.refiner == "vitmatte":
-        _safe_write(
-            "Warning: ViTMatte's training data terms (Adobe Image Matting Dataset) are disputed. "
+        warn(
+            "ViTMatte's training data terms (Adobe Image Matting Dataset) are disputed. "
             "Check them before any commercial use."
         )
+
+    provider = _check_ai_args(args, emitter)
+    plan_data = _read_plan_file(args.plan) if args.plan is not None else None
 
     video_info = _probe_video(source)
     _check_gpu()
@@ -521,26 +817,43 @@ def _run_pipeline(
 
     blender = export.find_blender(args.blender)
     if blender is None:
-        _safe_write(
+        msg = (
             "Blender 4.5 or newer was not found. Skipping FBX export "
             f"(get Blender at {BLENDER_DOWNLOAD_URL})."
         )
+        if emitter is not None:
+            emitter.warning(msg)
+        else:
+            _safe_write(msg)
 
     weights_dir = _DEFAULT_WEIGHTS_DIR
-    models.ensure_weights(weights_dir, vitmatte=(args.refiner == "vitmatte"), assume_yes=args.yes)
+    ensure_kwargs: dict[str, object] = {
+        "vitmatte": args.refiner == "vitmatte",
+        "assume_yes": args.yes,
+        "fill": not args.no_fill,
+    }
+    if emitter is not None:
+        ensure_kwargs["on_stage_start"] = lambda: emitter.stage(0)
+        ensure_kwargs["on_progress"] = lambda d, t: emitter.progress(0, d, t, force=(d == t))
+    models.ensure_weights(weights_dir, **ensure_kwargs)  # type: ignore[arg-type]
 
     _check_work_disk_space(output_dir, video_info, start=args.start, duration=args.duration)
 
-    camera_mode = "background" if args.handheld else "static"
+    camera_mode = _CAMERA_MODES[args.camera]
     written: list[Path] = []
     state["written"] = written
     fbx_error: str | None = None
+    frame_count = 0
+    preview_dir = output_dir / ".preview"
     work_dir = Path(tempfile.mkdtemp(prefix=".work-", dir=output_dir))
 
     try:
         t0 = time.monotonic()
+        if emitter is not None:
+            emitter.stage(1)
         _safe_write("[1/4] Preparing video...")
         clip = video.prepare_video(source, work_dir, start=args.start, duration=args.duration)
+        frame_count = clip.frame_count
         _safe_write(
             f"      Done ({_format_elapsed(time.monotonic() - t0)}): "
             f"{clip.width}x{clip.height}, {clip.frame_count} frames @ {clip.fps:.3g} fps"
@@ -553,6 +866,8 @@ def _run_pipeline(
         )
 
         t0 = time.monotonic()
+        if emitter is not None:
+            emitter.stage(2)
         _safe_write(f"[2/4] Estimating motion ({camera_mode} camera)...")
         with _quiet_pose_noise():
             pose_result = pose.estimate_motion(
@@ -562,13 +877,60 @@ def _run_pipeline(
                 camera_mode=camera_mode,
                 focal_px=focal_px,
             )
+        motion = pose_result.motion
+
+        plan, saved_plan = None, None
+        if provider is not None:
+            plan = _ask_ai(args, provider, clip, pose_result, output_dir, emitter, warn)
+        if plan is not None or plan_data is not None:
+            try:
+                from camera_flux import understand
+
+                if plan is None:
+                    plan = understand.plan_from_dict(plan_data, len(motion.rotations))
+                saved_plan = understand.plan_to_dict(plan)  # before anchoring adds its own notes
+                understand.anchor(plan, motion)  # also replaces plan.contacts
+            except Exception as exc:
+                warn(f"The plan could not be used ({_log_failure(exc)}). Continuing without it.")
+                plan = None
+        if plan is not None:
+            if emitter is not None:
+                emitter.emit(
+                    {"event": "understood", "summary": str(plan.summary), "notes": [str(n) for n in plan.notes]}
+                )
+            _safe_write(f"      The AI understood: {plan.summary}")
+            for note in plan.notes:
+                _safe_write(f"      Note: {note}")
+
+        if not args.no_fill:
+            try:
+                from camera_flux import fill
+
+                filled = fill.fill_hidden(
+                    motion,
+                    pose_result.confidence,
+                    weights_dir,
+                    contacts=plan.contacts if plan is not None else (),
+                )
+                spans = [[round(a / clip.fps, 2), round(b / clip.fps, 2)] for a, b in filled.spans]
+                motion = filled.motion
+            except Exception as exc:
+                warn(f"Hidden parts could not be filled in ({_log_failure(exc)}). Keeping the motion as it was read.")
+            else:
+                if spans:
+                    if emitter is not None:
+                        emitter.emit({"event": "filled", "spans": spans})
+                    times = ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in spans)
+                    _safe_write(f"      The legs were hidden and made by the AI at: {times}")
         _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
 
         # Write animation files before matte starts so a matte failure cannot lose them.
         t0 = time.monotonic()
+        if emitter is not None:
+            emitter.stage(3)
         _safe_write("[3/4] Writing animation files...")
         bvh_path = output_dir / "motion.bvh"
-        export.write_bvh(pose_result.motion, bvh_path)
+        export.write_bvh(motion, bvh_path)
         written.append(bvh_path)
 
         cam_path = output_dir / "camera.json"
@@ -578,69 +940,150 @@ def _run_pipeline(
         if blender is not None:
             fbx_path = output_dir / "motion.fbx"
             try:
-                export.write_fbx(pose_result.motion, pose_result.camera, fbx_path, blender)
+                export.write_fbx(motion, pose_result.camera, fbx_path, blender)
             except CameraFluxError as exc:
                 fbx_error = str(exc)
-                _safe_write(
-                    f"Warning: FBX export failed ({fbx_error}). Continuing with actor matte.",
-                    stream=sys.stderr,
+                warn(
+                    f"FBX export failed ({fbx_error}). Continuing with actor matte.",
+                    to_stderr=True,
                 )
             else:
                 written.append(fbx_path)
+
+        if plan is not None:
+            plan_path = output_dir / "plan.json"
+            try:
+                plan_path.write_text(json.dumps(saved_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+                written.append(plan_path)
+            except Exception as exc:
+                warn(f"plan.json could not be written ({_log_failure(exc)}).")
+
+        if plan is not None and plan.edits:
+            try:
+                from camera_flux import edit
+
+                edited = edit.apply_edits(motion, plan.edits, None if args.no_fill else weights_dir)
+                edited_bvh = output_dir / "motion_edited.bvh"
+                export.write_bvh(edited, edited_bvh)
+                written.append(edited_bvh)
+                state["edited_frames"] = len(edited.rotations)
+                if blender is not None:
+                    edited_fbx = output_dir / "motion_edited.fbx"
+                    export.write_fbx(edited, pose_result.camera, edited_fbx, blender)
+                    written.append(edited_fbx)
+            except Exception as exc:
+                warn(f"Your changes could not be applied ({_log_failure(exc)}). The unchanged motion files are complete.")
+
+        if args.preview:
+            try:
+                import camera_flux.preview as preview
+
+                preview.write_preview_json(
+                    motion, pose_result.camera, clip, preview_dir / "preview.json"
+                )
+            except Exception as exc:
+                warn(f"Preview motion could not be written: {exc}")
         _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
 
         t0 = time.monotonic()
+        if emitter is not None:
+            emitter.stage(4)
         _safe_write(f"[4/4] Extracting actor matte ({args.refiner} refiner)...")
         mask_path = output_dir / "mask.mp4"
         total_frames = clip.frame_count
-        is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) and emitter is None
         last_update = 0.0
         last_bucket = 0
         last_len = 0
         done = 0
 
-        with (
-            contextlib.closing(
-                matte.extract_matte(clip, pose_result.track, weights_dir, refiner=args.refiner)
-            ) as frames,
-            video.MaskWriter(mask_path, clip) as writer,
-        ):
-            for alpha in frames:
-                writer.write(alpha)
-                done += 1
-                now = time.monotonic()
-                elapsed = now - t0
-                if is_tty:
-                    if done == total_frames or now - last_update >= 1.0:
-                        msg = _format_matte_progress(done, total_frames, elapsed)
-                        padded = msg.ljust(last_len)
-                        last_len = len(msg)
-                        _safe_write(padded, end="\n" if done == total_frames else "\r")
-                        last_update = now
-                else:
-                    bucket = (done * 10) // max(1, total_frames)
-                    if bucket > last_bucket or done == total_frames:
-                        _safe_write(_format_matte_progress(done, total_frames, elapsed))
-                        last_bucket = bucket
+        preview_writer = None
+        if args.preview:
+            try:
+                import camera_flux.preview as preview
+
+                pw = preview.PreviewVideoWriter(preview_dir / "preview.mp4", clip)
+                pw.__enter__()
+                preview_writer = pw
+            except Exception as exc:
+                warn(f"Preview video could not be started: {exc}")
+                preview_writer = None
+
+        try:
+            with (
+                contextlib.closing(
+                    matte.extract_matte(clip, pose_result.track, weights_dir, refiner=args.refiner)
+                ) as frames,
+                video.MaskWriter(mask_path, clip) as writer,
+            ):
+                for alpha in frames:
+                    writer.write(alpha)
+                    if preview_writer is not None:
+                        try:
+                            preview_writer.write(alpha)
+                        except Exception as exc:
+                            warn(f"Preview video stopped: {exc}")
+                            try:
+                                preview_writer.__exit__(type(exc), exc, exc.__traceback__)
+                            except Exception:
+                                pass
+                            preview_writer = None
+                    done += 1
+                    if emitter is not None:
+                        emitter.progress(4, done, total_frames, force=(done == total_frames))
+                        continue
+                    now = time.monotonic()
+                    elapsed = now - t0
+                    if is_tty:
+                        if done == total_frames or now - last_update >= 1.0:
+                            msg = _format_matte_progress(done, total_frames, elapsed)
+                            padded = msg.ljust(last_len)
+                            last_len = len(msg)
+                            _safe_write(padded, end="\n" if done == total_frames else "\r")
+                            last_update = now
+                    else:
+                        bucket = (done * 10) // max(1, total_frames)
+                        if bucket > last_bucket or done == total_frames:
+                            _safe_write(_format_matte_progress(done, total_frames, elapsed))
+                            last_bucket = bucket
+        finally:
+            if preview_writer is not None:
+                try:
+                    preview_writer.__exit__(None, None, None)
+                except Exception as exc:
+                    warn(f"Preview video could not be finalized: {exc}")
         written.append(mask_path)
         _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
+    try:
+        from camera_flux import quality
+
+        state["quality"] = round(float(quality.measure(motion).total), 1)
+    except Exception as exc:
+        warn(f"The motion could not be scored: {_log_failure(exc)}")
+    else:
+        _safe_write(
+            f"\nMotion quality: {state['quality']} of 100 (how steady the feet are and how smooth "
+            "the movement is, not how close it is to the video)."
+        )
+
     _safe_write(f"\nFinished in {_format_elapsed(time.monotonic() - total_start)}. Files written:")
     for path in written:
         _safe_write(f"  - {path}")
-    return written, fbx_error
+    return written, fbx_error, frame_count
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    _configure_offline_env()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _main_with_emitter(args: argparse.Namespace, emitter: _JsonEmitter | None) -> int:
+    def emit_err(text: str) -> None:
+        if emitter is not None:
+            emitter.error(text)
+        _safe_write(f"Error: {text}", stream=sys.stderr)
 
     env_error = _check_environment()
     if env_error is not None:
-        _safe_write(f"Error: {env_error}", stream=sys.stderr)
+        emit_err(env_error)
         return 1
 
     from camera_flux._errors import is_oom_error
@@ -648,48 +1091,60 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     state: dict[str, object] = {"output_dir": None, "written": []}
     try:
-        with _plain_warnings():
-            written, fbx_error = _run_pipeline(args, state)
+        with _plain_warnings(emitter):
+            written, fbx_error, frame_count = _run_pipeline(args, state, emitter)
     except CameraFluxError as exc:
-        _safe_write(f"Error: {exc}", stream=sys.stderr)
-        _report_stale_outputs(state["output_dir"], state["written"])  # type: ignore[arg-type]
+        emit_err(str(exc))
+        _report_stale_outputs(state["output_dir"], state["written"], emitter)  # type: ignore[arg-type]
         return 1
     except KeyboardInterrupt:
+        if emitter is not None:
+            emitter.error("Cancelled.")
         _safe_write("Cancelled.", stream=sys.stderr)
-        _report_stale_outputs(state["output_dir"], state["written"])  # type: ignore[arg-type]
+        _report_stale_outputs(state["output_dir"], state["written"], emitter)  # type: ignore[arg-type]
         return 130
     except Exception as exc:
         if is_oom_error(exc):
-            _safe_write(
-                f"Error: not enough memory ({exc}). "
-                "Close other programs, use a shorter --duration, or increase the paging file.",
-                stream=sys.stderr,
+            emit_err(
+                f"not enough memory ({exc}). "
+                "Close other programs, use a shorter --duration, or increase the paging file."
             )
         elif _is_disk_full_error(exc):
             folder = state["output_dir"] or (
                 Path(exc.filename).parent if getattr(exc, "filename", None) else Path.cwd()
             )
-            _safe_write(
-                f"Error: disk is full in {folder}. Free up space and try again.",
-                stream=sys.stderr,
-            )
+            emit_err(f"disk is full in {folder}. Free up space and try again.")
         else:
             msg = (
-                f"Error: unexpected {type(exc).__name__}: {exc}. "
+                f"unexpected {type(exc).__name__}: {exc}. "
                 "This is a bug in camera-flux that can be reported."
             )
             if not args.debug:
                 msg += " Re-run with --debug for the full traceback."
-            _safe_write(msg, stream=sys.stderr)
+            emit_err(msg)
         if args.debug:
             traceback.print_exc(file=sys.stderr)
-        _report_stale_outputs(state["output_dir"], state["written"])  # type: ignore[arg-type]
+        _report_stale_outputs(state["output_dir"], state["written"], emitter)  # type: ignore[arg-type]
         return 1
 
     if fbx_error is not None:
-        _safe_write(f"Error: motion.fbx was not written: {fbx_error}", stream=sys.stderr)
-        _report_stale_outputs(state["output_dir"], written)
+        emit_err(f"motion.fbx was not written: {fbx_error}")
+        _report_stale_outputs(state["output_dir"], written, emitter)
         return 1
 
-    _report_stale_outputs(state["output_dir"], written)
+    _report_stale_outputs(state["output_dir"], written, emitter)
+    if emitter is not None:
+        emitter.done(written, frame_count, edited_frames=state.get("edited_frames"), quality=state.get("quality"))  # type: ignore[arg-type]
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _configure_offline_env()
+    _install_sigbreak_handler()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.progress_json:
+        with _redirect_stdout_to_stderr() as emitter:
+            return _main_with_emitter(args, emitter)
+    return _main_with_emitter(args, None)

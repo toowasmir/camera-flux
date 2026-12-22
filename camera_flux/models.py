@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -44,6 +45,112 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PACKAGE_ROOT = Path(__file__).resolve().parent
 _VITMATTE_PREFIX = "vitmatte-small/"
 _GEMX_PREFIX = "gem-x/"
+_FILL_PREFIX = "kimodo/"  # only for filling hidden parts
+
+# Human-readable model metadata for the graphical interface setup panel.
+_MODEL_GROUPS: tuple[tuple[str, str, str, str, bool], ...] = (
+    (
+        "gem-x/",
+        "NVIDIA GEM-X",
+        "NVIDIA Open Model License, SAM License, and DINOv3 License "
+        "(military, weapons, nuclear, espionage, and reverse engineering forbidden)",
+        "https://huggingface.co/nvidia/GEM-X",
+        False,
+    ),
+    (
+        "soma-x/",
+        "NVIDIA SOMA-X",
+        "Apache-2.0",
+        "https://huggingface.co/nvidia/SOMA-X",
+        False,
+    ),
+    (
+        "yolox/",
+        "YOLOX-X",
+        "Apache-2.0",
+        "https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0",
+        False,
+    ),
+    (
+        "sam2.1-hiera-base-plus/",
+        "SAM 2.1 Base+",
+        "Apache-2.0",
+        "https://huggingface.co/facebook/sam2.1-hiera-base-plus",
+        False,
+    ),
+    (
+        "kimodo/",
+        "NVIDIA Kimodo",
+        "NVIDIA Open Model License",
+        "https://huggingface.co/nvidia/Kimodo-SOMA-RP-v1.2",
+        False,
+    ),
+    (
+        "vitmatte-small/",
+        "ViTMatte-S",
+        "Apache-2.0 (training data terms disputed)",
+        "https://huggingface.co/hustvl/vitmatte-small-composition-1k",
+        True,
+    ),
+)
+
+
+def list_missing_models(weights_dir: Path) -> list[dict[str, object]]:
+    """Fast check (no hashing) returning missing weight groups for the UI setup panel."""
+    weights_dir = Path(weights_dir)
+    manifests = _discover_manifests()
+    if not manifests:
+        return []
+    entries = _load_entries(manifests, vitmatte=True)
+
+    missing_by_prefix: dict[str, int] = {}
+    extra_groups: dict[str, dict[str, object]] = {}
+
+    for entry in entries:
+        target = weights_dir / entry.rel_path
+        try:
+            ok = target.is_file() and target.stat().st_size == entry.size
+        except OSError:
+            ok = False
+        if ok:
+            continue
+
+        matched = False
+        for prefix, *_rest in _MODEL_GROUPS:
+            if entry.rel_path.startswith(prefix):
+                missing_by_prefix[prefix] = missing_by_prefix.get(prefix, 0) + entry.size
+                matched = True
+                break
+        if not matched:
+            folder = entry.rel_path.split("/", 1)[0]
+            group = extra_groups.setdefault(
+                folder,
+                {
+                    "name": folder,
+                    "licence": entry.licence,
+                    "url": entry.url,
+                    "size": 0,
+                    "optional": entry.optional,
+                },
+            )
+            group["size"] = int(group["size"]) + entry.size
+
+    out: list[dict[str, object]] = []
+    for prefix, name, licence, url, optional in _MODEL_GROUPS:
+        size = missing_by_prefix.get(prefix, 0)
+        if size > 0:
+            item: dict[str, object] = {
+                "name": name,
+                "licence": licence,
+                "url": url,
+                "size": size,
+                "optional": optional,
+            }
+            if prefix == _FILL_PREFIX:
+                item["fill"] = True  # not needed when filling is switched off
+            out.append(item)
+    out.extend(extra_groups.values())
+    return out
 
 
 @dataclass(frozen=True)
@@ -107,7 +214,7 @@ def _discover_manifests(package_root: Path | None = None) -> list[Path]:
     return sorted(root.glob("*/weights.json"))
 
 
-def _load_entries(manifest_paths: list[Path], *, vitmatte: bool) -> list[WeightEntry]:
+def _load_entries(manifest_paths: list[Path], *, vitmatte: bool, fill: bool = True) -> list[WeightEntry]:
     entries: list[WeightEntry] = []
     seen_paths: set[str] = set()
     required_keys = ("path", "url", "sha256", "size", "licence")
@@ -153,6 +260,8 @@ def _load_entries(manifest_paths: list[Path], *, vitmatte: bool) -> list[WeightE
             optional = bool(item.get("optional", False))
             is_vitmatte = rel_path.startswith(_VITMATTE_PREFIX)
             if is_vitmatte and not vitmatte:
+                continue
+            if rel_path.startswith(_FILL_PREFIX) and not fill:
                 continue
             if optional and not (vitmatte and is_vitmatte):
                 continue
@@ -451,7 +560,14 @@ def _print_progress(label: str, done: int, total: int, *, final: bool = False) -
     _safe_write(line, end=end)
 
 
-def _download_entry(weights_dir: Path, entry: WeightEntry) -> Path:
+def _download_entry(
+    weights_dir: Path,
+    entry: WeightEntry,
+    *,
+    progress_offset: int = 0,
+    progress_total: int = 0,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Path:
     target = _target_path(weights_dir, entry)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -527,8 +643,12 @@ def _download_entry(weights_dir: Path, entry: WeightEntry) -> Path:
                     now = time.monotonic()
                     if now - last_report >= _PROGRESS_INTERVAL_S:
                         _print_progress(entry.rel_path, downloaded, entry.size)
+                        if on_progress is not None:
+                            on_progress(progress_offset + downloaded, progress_total)
                         last_report = now
             _print_progress(entry.rel_path, downloaded, entry.size, final=True)
+            if on_progress is not None:
+                on_progress(progress_offset + downloaded, progress_total)
         except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             raise CameraFluxError(
                 f"Download interrupted for {entry.rel_path}: {exc}. Partial file kept; re-run to resume."
@@ -568,6 +688,9 @@ def ensure_weights(
     *,
     vitmatte: bool = False,
     assume_yes: bool = False,
+    fill: bool = True,
+    on_stage_start: Callable[[], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """Verify required model weights in ``weights_dir`` and download missing ones.
 
@@ -585,7 +708,7 @@ def ensure_weights(
             "Make sure the pose and matte modules are installed."
         )
 
-    entries = _load_entries(manifests, vitmatte=vitmatte)
+    entries = _load_entries(manifests, vitmatte=vitmatte, fill=fill)
     records = _load_verified(weights_dir)
     pending, records_changed = _find_missing(weights_dir, entries, records)
 
@@ -602,7 +725,21 @@ def ensure_weights(
     if records_changed:
         _save_verified(weights_dir, records)
 
+    if on_stage_start is not None:
+        on_stage_start()
+    total_bytes = sum(e.size for e in pending)
+    done_bytes = 0
+    if on_progress is not None:
+        on_progress(0, total_bytes)
+
     for entry in pending:
-        target = _download_entry(weights_dir, entry)
+        target = _download_entry(
+            weights_dir,
+            entry,
+            progress_offset=done_bytes,
+            progress_total=total_bytes,
+            on_progress=on_progress,
+        )
+        done_bytes += entry.size
         _mark_verified(records, entry, target)
         _save_verified(weights_dir, records)

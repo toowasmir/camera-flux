@@ -489,3 +489,20 @@ def test_weights_path_file_and_unwritable_dir_raise_camera_flux_error(
     with pytest.raises(CameraFluxError, match="not writable"):
         models.ensure_weights(ro_dir, assume_yes=True)
 
+
+
+def test_fill_weights_are_left_out_without_fill(tmp_path: Path) -> None:
+    from camera_flux import models
+
+    manifest = tmp_path / "weights.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {"path": p, "url": f"https://example.invalid/{p}", "sha256": "0" * 64, "size": 1, "licence": "x"}
+                for p in ("kimodo/model.bin", "yolox/a.onnx")
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert [e.rel_path for e in models._load_entries([manifest], vitmatte=False)] == ["kimodo/model.bin", "yolox/a.onnx"]
+    assert [e.rel_path for e in models._load_entries([manifest], vitmatte=False, fill=False)] == ["yolox/a.onnx"]

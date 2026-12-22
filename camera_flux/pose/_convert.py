@@ -8,7 +8,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
-from camera_flux.types import Camera, Motion, default_intrinsics
+from camera_flux.types import Motion, default_intrinsics
 
 
 def build_intrinsics(width: int, height: int, focal_px: float | None = None) -> np.ndarray:
@@ -127,20 +127,11 @@ def _project_so3(matrix: np.ndarray) -> np.ndarray:
     return r
 
 
-def _fit_rigid(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Kabsch rigid transform ``(R, t)`` minimizing ``||R @ src_i + t - dst_i||``."""
-    src_mean = src.mean(axis=0)
-    dst_mean = dst.mean(axis=0)
-    cov = (dst - dst_mean).T @ (src - src_mean)
-    r = _project_so3(cov)
-    t = dst_mean - r @ src_mean
-    return r, t
-
-
 def fit_fixed_world_from_camera(
     global_orient_cam: np.ndarray,
     global_orient_world: np.ndarray,
     *,
+    r_w2c: np.ndarray | None = None,
     frame_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute one constant gravity-aligned ``world_from_camera`` rotation (3, 3).
@@ -148,6 +139,8 @@ def fit_fixed_world_from_camera(
     Extracts the mean camera-space gravity ("up") direction from the frame-wise
     ``R_world @ R_cam.T`` pairs, eliminating GEM-X's accumulated yaw drift while
     keeping world space right-handed, ``+Y`` up, and camera forward near ``+Z``.
+    With a turning camera, ``r_w2c`` ``(T, 3, 3)`` (camera 0 to camera t) brings every
+    sample into the first camera, and the result is the rotation of that camera.
     When ``frame_mask`` is given, only selected frames contribute to the mean.
     """
     r_c = rotvec_to_matrix(global_orient_cam)
@@ -155,16 +148,18 @@ def fit_fixed_world_from_camera(
     if r_c.shape != r_w.shape or r_c.ndim != 3 or r_c.shape[1:] != (3, 3):
         raise ValueError(f"Expected matching (T, 3) axis-angle arrays, got {r_c.shape} and {r_w.shape}")
 
+    r_c2w = r_w @ np.swapaxes(r_c, -1, -2)
+    if r_w2c is not None:
+        r_c2w = r_c2w @ np.asarray(r_w2c, dtype=np.float64)
+
     if frame_mask is not None:
         mask = np.asarray(frame_mask, dtype=bool)
         if mask.shape != (len(r_c),):
             raise ValueError(f"frame_mask must have shape ({len(r_c)},), got {mask.shape}")
         if mask.any():
-            r_c = r_c[mask]
-            r_w = r_w[mask]
+            r_c2w = r_c2w[mask]
 
     # World +Y expressed in camera coordinates for each frame.
-    r_c2w = r_w @ np.swapaxes(r_c, -1, -2)
     up_cam_samples = r_c2w[:, 1, :]  # row 1 of R_c2w is R_c2w.T @ [0, 1, 0]
     up_cam = up_cam_samples.mean(axis=0)
     up_norm = np.linalg.norm(up_cam)
@@ -205,53 +200,3 @@ def smooth_depth_preserve_rays(
     t_cam[:, 1] *= scale
     t_cam[:, 2] = z_smooth
     return t_cam
-
-
-def derive_static_camera(
-    joints_cam: np.ndarray,
-    joints_world: np.ndarray,
-    intrinsics: np.ndarray,
-) -> tuple[Camera, dict[str, float]]:
-    """Derive one static ``Camera`` (``world_from_camera``) from cam/world joint sequences.
-
-    Returns ``(camera, fit_stats)`` where ``fit_stats`` reports how tightly one static
-    camera fits every frame (joint RMS error, rotation spread, position spread).
-    """
-    cam = np.asarray(joints_cam, dtype=np.float64)
-    wld = np.asarray(joints_world, dtype=np.float64)
-    if cam.shape != wld.shape or cam.ndim != 3 or cam.shape[2] != 3:
-        raise ValueError(f"Expected matching (T, J, 3) joint arrays, got {cam.shape} and {wld.shape}")
-
-    t_count = cam.shape[0]
-    r_per = np.empty((t_count, 3, 3), dtype=np.float64)
-    p_per = np.empty((t_count, 3), dtype=np.float64)
-    for t in range(t_count):
-        r_per[t], p_per[t] = _fit_rigid(cam[t], wld[t])
-
-    # Chordal mean rotation on SO(3) and mean camera centre.
-    r_static = _project_so3(r_per.mean(axis=0))
-    p_static = p_per.mean(axis=0)
-
-    # Fit diagnostics across all frames.
-    rel_angles = np.empty(t_count, dtype=np.float64)
-    for t in range(t_count):
-        d_rot = r_static.T @ r_per[t]
-        rel_angles[t] = np.degrees(np.linalg.norm(Rotation.from_matrix(d_rot).as_rotvec()))
-    pos_err_m = np.linalg.norm(p_per - p_static[None, :], axis=-1)
-    aligned = np.einsum("ij,tkj->tki", r_static, cam) + p_static[None, None, :]
-    joint_err_m = np.linalg.norm(aligned - wld, axis=-1)
-
-    stats = {
-        "rotation_mean_deg": float(rel_angles.mean()),
-        "rotation_max_deg": float(rel_angles.max()),
-        "position_mean_mm": float(pos_err_m.mean() * 1000.0),
-        "position_max_mm": float(pos_err_m.max() * 1000.0),
-        "joint_rms_mm": float(np.sqrt((joint_err_m**2).mean()) * 1000.0),
-        "joint_max_mm": float(joint_err_m.max() * 1000.0),
-    }
-    camera = Camera(
-        intrinsics=np.asarray(intrinsics, dtype=np.float64),
-        rotation=r_static,
-        position=p_static,
-    )
-    return camera, stats

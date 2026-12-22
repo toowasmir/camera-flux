@@ -49,7 +49,7 @@ def _make_pose_result(frames: int = 4) -> Any:
         rotation=np.eye(3, dtype=np.float64),
         position=np.zeros(3, dtype=np.float64),
     )
-    return types.SimpleNamespace(motion=motion, track=track, camera=camera)
+    return types.SimpleNamespace(motion=motion, track=track, camera=camera, confidence=None)
 
 
 def _install_standins(
@@ -162,13 +162,31 @@ def _install_standins(
     fake_matte.extract_matte = extract_matte
     set_submod("matte", fake_matte)
 
+    fake_fill = types.ModuleType("camera_flux.fill")
+    fake_fill.fill_hidden = lambda motion, confidence, weights_dir, *, contacts=(): types.SimpleNamespace(
+        motion=motion, spans=[]
+    )
+    set_submod("fill", fake_fill)
+
+    fake_quality = types.ModuleType("camera_flux.quality")
+    fake_quality.measure = lambda motion: types.SimpleNamespace(total=87.25)
+    set_submod("quality", fake_quality)
+
     fake_models = types.ModuleType("camera_flux.models")
 
-    def ensure_weights(weights_dir: Path, *, vitmatte: bool = False, assume_yes: bool = False) -> None:
+    def ensure_weights(
+        weights_dir: Path,
+        *,
+        vitmatte: bool = False,
+        assume_yes: bool = False,
+        fill: bool = True,
+        on_stage_start=None,
+        on_progress=None,
+    ) -> None:
         calls.append(
             (
                 "ensure_weights",
-                {"weights_dir": weights_dir, "vitmatte": vitmatte, "assume_yes": assume_yes},
+                {"weights_dir": weights_dir, "vitmatte": vitmatte, "assume_yes": assume_yes, "fill": fill},
             )
         )
         maybe_fail("ensure_weights")
@@ -519,6 +537,21 @@ def test_turkish_paths_and_non_utf8_console(monkeypatch: pytest.MonkeyPatch, tmp
         buf_out.flush()
         buf_err.flush()
         assert "motion.bvh" in buf_out.buffer.getvalue().decode(encoding, errors="replace")
+
+
+def test_fbx_failure_goes_to_stderr_without_progress_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    _install_standins(monkeypatch, calls=calls, fail_stage="write_fbx", frames=2)
+
+    assert cli.main([str(video), "-o", str(tmp_path / "out")]) == 1
+    captured = capsys.readouterr()
+    assert "FBX export failed" not in captured.out
+    assert "FBX export failed" in captured.err
+
 
 
 @pytest.mark.parametrize(

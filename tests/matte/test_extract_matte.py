@@ -81,7 +81,7 @@ def test_extract_matte_frame_count_and_range(tmp_path, monkeypatch):
     fake_tracker = _FakeTracker(clip.height, clip.width)
     fake_refiner = _FakeRefiner()
 
-    monkeypatch.setattr("camera_flux.matte.Sam2Tracker.from_weights", lambda _w: fake_tracker)
+    monkeypatch.setattr("camera_flux.matte.Sam2Tracker.from_weights", lambda _w, **_kw: fake_tracker)
     monkeypatch.setattr("camera_flux.matte._create_refiner", lambda _r, _w: fake_refiner)
     monkeypatch.setattr(
         "camera_flux.matte._iter_clip_frames",
@@ -111,7 +111,7 @@ def test_extract_matte_early_exit_frees_resources(tmp_path, monkeypatch):
     fake_tracker = _FakeTracker(clip.height, clip.width)
     fake_refiner = _FakeRefiner()
 
-    monkeypatch.setattr("camera_flux.matte.Sam2Tracker.from_weights", lambda _w: fake_tracker)
+    monkeypatch.setattr("camera_flux.matte.Sam2Tracker.from_weights", lambda _w, **_kw: fake_tracker)
     monkeypatch.setattr("camera_flux.matte._create_refiner", lambda _r, _w: fake_refiner)
     monkeypatch.setattr(
         "camera_flux.matte._iter_clip_frames",
@@ -203,7 +203,7 @@ def test_extract_matte_applies_flicker_smoothing(tmp_path, monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr("camera_flux.matte.Sam2Tracker.from_weights", lambda _w: _StaticTracker())
+    monkeypatch.setattr("camera_flux.matte.Sam2Tracker.from_weights", lambda _w, **_kw: _StaticTracker())
     monkeypatch.setattr("camera_flux.matte._create_refiner", lambda _r, _w: _JitterRefiner())
     monkeypatch.setattr("camera_flux.matte._iter_clip_frames", lambda _c: (static_rgb.copy() for _ in range(n)))
 

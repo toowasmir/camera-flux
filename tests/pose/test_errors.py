@@ -297,7 +297,7 @@ def test_oom_at_any_stage_raises_guidance_camera_flux_error(
             patch("gem.common.pose2d.load_native77_detector", return_value=_FakeKP()),
             patch(
                 "gem.inference.camera_motion.camera_motion",
-                return_value={"cam_angvel": torch.zeros((4, 3)), "diagnostics": {}},
+                return_value={"R_w2c": torch.eye(3).repeat(4, 1, 1), "cam_angvel": torch.zeros((4, 3)), "diagnostics": {}},
             ),
             patch("gem.pose.api.load_pose_checkpoint", return_value=object()),
             patch(
@@ -306,7 +306,10 @@ def test_oom_at_any_stage_raises_guidance_camera_flux_error(
             ),
             patch("gem.inference.motion.load_predictor", return_value=object()),
             patch("gem.inference.motion.run_motion", return_value=fake_motion_out),
-            patch("camera_flux.pose.pipeline._run_anchored_contact_static", side_effect=lambda _a, b, *_r: b),
+            patch(
+                "camera_flux.pose.pipeline._run_anchored_contact",
+                side_effect=lambda _a, b, *_r, **_kw: (b, np.ones((4, 2), dtype=bool)),
+            ),
             patch("camera_flux.pose.pipeline._build_soma_adapter", return_value=_FakeAdapter()),
             patch("camera_flux.pose.pipeline.remove_floor_drift", side_effect=exc),
         ):
@@ -318,7 +321,7 @@ def test_oom_at_any_stage_raises_guidance_camera_flux_error(
     assert "paging file" in msg
 
 
-def test_detector_cuda_failure_warns_and_falls_back_to_cpu(capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture):
+def test_detector_cuda_failure_warns_and_falls_back_to_cpu():
     calls: list[tuple[str, str]] = []
 
     def fake_yolox(checkpoint: str, **kwargs):
@@ -328,7 +331,7 @@ def test_detector_cuda_failure_warns_and_falls_back_to_cpu(capsys: pytest.Captur
         return SimpleNamespace(device="cpu")
 
     with (
-        caplog.at_level("WARNING"),
+        pytest.warns(UserWarning, match="much slower"),
         patch("gem.common.detectors.YOLOXONNX", side_effect=fake_yolox),
     ):
         detector, actual_device = _create_detector({"checkpoint": "yolox_x.onnx", "device": "cuda"})
@@ -336,10 +339,6 @@ def test_detector_cuda_failure_warns_and_falls_back_to_cpu(capsys: pytest.Captur
     assert actual_device == "cpu"
     assert detector.device == "cpu"
     assert calls == [("yolox_x.onnx", "cuda"), ("yolox_x.onnx", "cpu")]
-    out = capsys.readouterr().out
-    assert "Falling back to CPU detection" in out
-    assert "much slower" in out
-    assert any("Falling back to CPU detection" in rec.message for rec in caplog.records)
 
 
 def test_detector_cpu_failure_propagates():
@@ -422,7 +421,7 @@ def test_static_fit_frame_mask_filters_and_falls_back():
     assert not fallback
     assert mask.tolist() == [False, True, False, False, False]
 
-    with pytest.warns(UserWarning, match="falling back to all frames"):
+    with pytest.warns(UserWarning, match="cut off or hard to see"):
         mask_fb, fallback_fb = _static_fit_frame_mask(
             boxes, kp, obs, width=100, height=200, min_frames=3
         )

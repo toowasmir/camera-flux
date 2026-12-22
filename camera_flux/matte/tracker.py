@@ -19,6 +19,10 @@ MAX_NON_COND_MEMORY = 20
 # Keep at most 4 conditioning frames to bound memory; this changes results from the 5th prompt on.
 MAX_COND_MEMORY = 4
 REPROMPT_IOU_THRESHOLD = 0.15
+MIN_BOX_AREA_RATIO = 0.05
+# Detection gaps: the mask must stay where it was one frame ago, and not for ever.
+GAP_MIN_OVERLAP = 0.3
+GAP_MAX_FRAMES = 60
 
 SAM2_REQUIRED_FILES = (
     "config.json",
@@ -205,20 +209,46 @@ def _decode_mask(processor, pred_masks, height: int, width: int) -> np.ndarray:
     return (m.detach().cpu().numpy() > 0).astype(np.uint8)
 
 
+def _object_score(output) -> float | None:
+    """Return SAM 2's object presence logit if available (<= 0 means occluded/absent)."""
+    logits = getattr(output, "object_score_logits", None)
+    if logits is None:
+        return None
+    return float(logits.detach().float().cpu().reshape(-1)[0])
+
+
+def _box_area_ratio(mask: np.ndarray, box: list[float]) -> float:
+    """Ratio of foreground mask pixels to the box area."""
+    box_area = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
+    return float(np.count_nonzero(mask)) / box_area
+
+
+def _overlap(a: np.ndarray, b: np.ndarray) -> float:
+    """Shared pixels as a share of the smaller mask, so pieces of the previous mask score 1."""
+    smaller = min(np.count_nonzero(a), np.count_nonzero(b))
+    return float(np.count_nonzero((a > 0) & (b > 0))) / smaller if smaller else 0.0
+
+
 class Sam2Tracker:
     """Streams one frame at a time through Sam2VideoModel with bounded memory.
 
     Re-prompt rule (using only the given ``ActorTrack``; never picks a person):
       1. Leading invisible frames emit empty masks and do not initialize tracking.
       2. First visible frame initializes the session with its track box.
-      3. Invisible frames after start emit empty masks, skip SAM inference, and
-         mark ``needs_reprompt=True`` so reappearance prompts fresh with the box.
+      3. On an invisible frame after tracking has started, never read ``box``;
+         propagate SAM 2 without prompts while it still sees the actor
+         (non-empty mask and ``object_score_logits > 0``) where it was: the mask
+         must overlap the previous frame's mask (another person taking over jumps),
+         for at most ``max_gap`` frames in a row. Once SAM 2 loses the actor, emit
+         empty masks, skip inference, and set ``needs_reprompt=True``.
       4. On a visible frame after tracking has started, re-prompt with the track
          box (reusing cached vision features) if:
-           - ``needs_reprompt`` is True (actor just returned), or
+           - ``needs_reprompt`` is True (actor returned after loss), or
            - the propagated mask is empty, or
-           - the mask's bounding-box IoU with the track box drops below 0.15
-             (drift or cut recovery).
+           - mask bbox IoU with the track box drops below 0.15, or
+           - mask area is under 5% of the track box area.
+         Keep whichever mask (original or re-prompted) agrees better with the box;
+         if the IoU was low and the re-prompt finds nothing, emit an empty mask.
     """
 
     def __init__(
@@ -232,6 +262,7 @@ class Sam2Tracker:
         max_cond: int = MAX_COND_MEMORY,
         reprompt_iou_threshold: float = REPROMPT_IOU_THRESHOLD,
         bounded: bool = True,
+        max_gap: int = GAP_MAX_FRAMES,
     ) -> None:
         self._model = model
         self._processor = processor
@@ -243,6 +274,9 @@ class Sam2Tracker:
         self._bounded = bounded
         self._session = None
         self._needs_reprompt = True
+        self._max_gap = max_gap
+        self._gap = 0  # invisible frames in a row
+        self._prev_mask: np.ndarray | None = None
         self._owns_model = False
 
     @classmethod
@@ -252,6 +286,7 @@ class Sam2Tracker:
         *,
         max_non_cond: int = MAX_NON_COND_MEMORY,
         max_cond: int = MAX_COND_MEMORY,
+        max_gap: int = GAP_MAX_FRAMES,
     ) -> "Sam2Tracker":
         model_dir = check_sam2_weights(weights_dir)
         validate_model_files(model_dir, SAM2_REQUIRED_FILES, "SAM 2.1 Base+")
@@ -292,6 +327,7 @@ class Sam2Tracker:
             max_non_cond=max_non_cond,
             max_cond=max_cond,
             bounded=True,
+            max_gap=max_gap,
         )
         tracker._owns_model = True
         return tracker
@@ -317,13 +353,18 @@ class Sam2Tracker:
         h, w = rgb.shape[:2]
 
         if not visible:
-            self._needs_reprompt = True
-            return np.zeros((h, w), dtype=np.uint8)
+            # Never read box on invisible frames (types.py contract).
+            # If tracking is not active or already lost, emit zero and wait for visible=True.
+            if self._session is None or self._needs_reprompt:
+                self._needs_reprompt = True
+                return np.zeros((h, w), dtype=np.uint8)
+            clamped_box = None
+        else:
+            clamped_box = clamp_box(box, w, h) if box is not None else None
+            if self._session is None and clamped_box is None:
+                return np.zeros((h, w), dtype=np.uint8)
 
-        clamped_box = clamp_box(box, w, h) if box is not None else None
-        if self._session is None and clamped_box is None:
-            return np.zeros((h, w), dtype=np.uint8)
-
+        self._gap = 0 if visible else self._gap + 1
         session = self._ensure_session(h, w)
 
         try:
@@ -335,7 +376,7 @@ class Sam2Tracker:
                 # streaming=False caps object pointers to len(processed_frames) == 1
                 # after popping earlier frames.
                 prompted_this_frame = False
-                if self._needs_reprompt and clamped_box is not None:
+                if visible and self._needs_reprompt and clamped_box is not None:
                     if session.get_obj_num() > 0:
                         _clear_object_memory(session, frame_idx, clear_cond=False)
                     self._processor.add_inputs_to_inference_session(
@@ -354,20 +395,34 @@ class Sam2Tracker:
 
                 mask = _decode_mask(self._processor, output.pred_masks, h, w)
 
-                # Drift / empty-mask recovery using the track box (reuses cached vision features).
-                # Skip when we already prompted on this frame with the exact same box.
-                if (not prompted_this_frame) and clamped_box is not None:
+                if not visible:
+                    # During a track gap, keep SAM 2's mask only while it confidently sees
+                    # the same locked actor (handles partial occlusion like a fence).
+                    obj_score = _object_score(output)
+                    if (
+                        (not mask.any())
+                        or (obj_score is not None and obj_score <= 0.0)
+                        or self._gap > self._max_gap
+                        or self._prev_mask is None
+                        or _overlap(mask, self._prev_mask) < GAP_MIN_OVERLAP
+                    ):
+                        self._needs_reprompt = True
+                        mask = np.zeros((h, w), dtype=np.uint8)
+                elif (not prompted_this_frame) and clamped_box is not None:
+                    # Drift / empty-mask / too-small recovery using the observed track box
+                    # (reuses cached vision features). Skip if we already prompted this frame.
                     is_empty = not mask.any()
-                    low_iou = (not is_empty) and (
-                        mask_bbox_iou(mask, clamped_box) < self._reprompt_iou_threshold
-                    )
-                    if is_empty or low_iou:
-                        logger.warning(
-                            "Frame %d: re-prompting SAM 2 from track box (%s).",
-                            frame_idx,
-                            "empty mask" if is_empty else "low IoU with track box",
+                    orig_iou = 0.0 if is_empty else mask_bbox_iou(mask, clamped_box)
+                    low_iou = (not is_empty) and (orig_iou < self._reprompt_iou_threshold)
+                    too_small = (not is_empty) and (_box_area_ratio(mask, clamped_box) < MIN_BOX_AREA_RATIO)
+                    if is_empty or low_iou or too_small:
+                        reason = (
+                            "empty mask"
+                            if is_empty
+                            else ("low IoU with track box" if low_iou else "mask too small for track box")
                         )
-                        _clear_object_memory(session, frame_idx, clear_cond=low_iou)
+                        logger.warning("Frame %d: re-prompting SAM 2 from track box (%s).", frame_idx, reason)
+                        _clear_object_memory(session, frame_idx, clear_cond=(low_iou or too_small))
                         self._processor.add_inputs_to_inference_session(
                             session,
                             frame_idx=frame_idx,
@@ -377,7 +432,21 @@ class Sam2Tracker:
                             clear_old_inputs=True,
                         )
                         output = self._model(inference_session=session, frame=pixel_values, frame_idx=frame_idx)
-                        mask = _decode_mask(self._processor, output.pred_masks, h, w)
+                        reprompt_mask = _decode_mask(self._processor, output.pred_masks, h, w)
+                        if reprompt_mask.any():
+                            re_iou = mask_bbox_iou(reprompt_mask, clamped_box)
+                            re_big = _box_area_ratio(reprompt_mask, clamped_box) >= MIN_BOX_AREA_RATIO
+                            if (
+                                is_empty
+                                or (too_small and re_big and re_iou >= self._reprompt_iou_threshold)
+                                or re_iou >= orig_iou
+                            ):
+                                mask = reprompt_mask
+                        elif low_iou:
+                            # Probably another person and nobody at the track box: show nobody.
+                            mask = reprompt_mask
+                            _clear_object_memory(session, frame_idx, clear_cond=True)
+                            self._needs_reprompt = True
         except torch.OutOfMemoryError as exc:
             if self._device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -394,6 +463,7 @@ class Sam2Tracker:
                     max_cond=self._max_cond,
                 )
 
+        self._prev_mask = mask if mask.any() else None
         return mask
 
     def close(self) -> None:

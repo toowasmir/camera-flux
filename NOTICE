@@ -37,6 +37,15 @@ NVIDIA SOMA-X (nvidia/SOMA-X, py-soma-x)
   SMPL-Body was used for character animation courtesy of the Max Planck
   Institute for Intelligent Systems.
 
+NVIDIA Kimodo weights (nvidia/Kimodo-SOMA-RP-v1.2)
+  Licensed by NVIDIA Corporation under the NVIDIA Open Model License.
+  Full text: licenses/NVIDIA-Open-Model-License.txt
+
+NVIDIA Kimodo code (nv-tlabs/kimodo)
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. Licensed under Apache-2.0.
+  A cut-down and changed copy, with its skeleton file, is in
+  camera_flux/_vendor/kimodo/ (licence and list of changes there).
+
 Megvii YOLOX (yolox_x.onnx)
   Licensed under Apache-2.0 (licenses/Apache-2.0.txt).
 

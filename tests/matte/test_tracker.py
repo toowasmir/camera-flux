@@ -134,12 +134,17 @@ def test_bounded_loop_matches_unbounded_and_caps_memory():
         unbounded.close()
 
 
-def test_late_entry_disappearance_and_reappearance():
+def test_late_entry_disappearance_and_reappearance(monkeypatch):
     model, processor = _tiny_sam2()
     rng = np.random.default_rng(1)
     frames = [rng.integers(0, 255, size=(64, 64, 3), dtype=np.uint8) for _ in range(8)]
     visible = [False, False, True, True, False, False, True, True]
     box = np.array([12.0, 12.0, 52.0, 52.0], dtype=np.float32)
+
+    # Simulate a real disappearance: obj_score <= 0 during the middle invisible gap.
+    scores = {2: 5.0, 3: 5.0, 4: -2.0, 6: 5.0, 7: 5.0}
+    monkeypatch.setattr("camera_flux.matte.tracker._object_score", lambda _out: scores.get(cur_t[0], -1.0))
+    cur_t = [0]
 
     tracker = Sam2Tracker(
         model,
@@ -150,14 +155,13 @@ def test_late_entry_disappearance_and_reappearance():
         bounded=True,
     )
     try:
-        # Pass box on initial and return frames (frames 2 and 6) to test pure visibility transitions.
-        masks = [
-            tracker.step(t, rgb, visible=visible[t], box=box if t in (2, 6) else None)
-            for t, rgb in enumerate(frames)
-        ]
+        masks = []
+        for t, rgb in enumerate(frames):
+            cur_t[0] = t
+            masks.append(tracker.step(t, rgb, visible=visible[t], box=box if t in (2, 6) else None))
         # Leading invisible frames must emit zeros and not create a session.
         assert not masks[0].any() and not masks[1].any()
-        # Middle invisible frames must emit zeros.
+        # Middle invisible frames where SAM 2 reports absence must emit zeros.
         assert not masks[4].any() and not masks[5].any()
         # Re-prompt happened on frame 2 (initial) and frame 6 (reappearance).
         assert sorted(tracker._session.output_dict_per_obj[0]["cond_frame_outputs"].keys()) == [2, 6]
@@ -247,11 +251,12 @@ def test_reprompt_rule_good_empty_and_low_iou(monkeypatch):
         tracker.close()
 
 
-def test_cond_memory_cap_after_many_prompts():
+def test_cond_memory_cap_after_many_prompts(monkeypatch):
     """More than MAX_COND_MEMORY prompts must keep cond and point entries capped at 4."""
     model, processor = _tiny_sam2()
     rgb = np.zeros((64, 64, 3), dtype=np.uint8)
     box = np.array([10.0, 10.0, 50.0, 50.0], dtype=np.float32)
+    monkeypatch.setattr("camera_flux.matte.tracker._object_score", lambda _out: -1.0)
 
     tracker = Sam2Tracker(
         model,
@@ -441,3 +446,217 @@ def test_sam2_load_missing_package_passes_through(tmp_path, monkeypatch):
     monkeypatch.setattr(Sam2VideoModel, "from_pretrained", boom)
     with pytest.raises(ModuleNotFoundError, match="PIL"):
         Sam2Tracker.from_weights(tmp_path)
+
+
+def test_partial_occlusion_gap_keeps_tracking_without_box_or_reprompt(monkeypatch):
+    """During visible=False (e.g. behind a fence), keep SAM 2's mask while object_score > 0."""
+    model, processor = _tiny_sam2()
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    box = np.array([10.0, 10.0, 50.0, 50.0], dtype=np.float32)
+    garbage_box = np.array([0.0, 0.0, 2.0, 2.0], dtype=np.float32)
+
+    actor_mask = np.zeros((64, 64), dtype=np.uint8)
+    actor_mask[10:35, 12:48] = 1  # upper body above fence
+
+    calls = 0
+    orig_forward = model.forward
+
+    def counting_forward(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_forward(*args, **kwargs)
+
+    monkeypatch.setattr(model, "forward", counting_forward)
+    monkeypatch.setattr("camera_flux.matte.tracker._decode_mask", lambda *_a: actor_mask.copy())
+    monkeypatch.setattr("camera_flux.matte.tracker._object_score", lambda _out: 9.0)
+
+    tracker = Sam2Tracker(model, processor, device=torch.device("cpu"), dtype=torch.float32)
+    try:
+        m0 = tracker.step(0, rgb, visible=True, box=box)
+        assert m0.any() and calls == 1
+
+        # Unobserved frames with garbage boxes must NOT read box and must keep tracking.
+        for t in (1, 2, 3):
+            calls = 0
+            mt = tracker.step(t, rgb, visible=False, box=garbage_box)
+            assert calls == 1
+            assert np.array_equal(mt, actor_mask)
+
+        # Return to visible=True with good IoU -> still single forward, no re-prompt flicker.
+        calls = 0
+        m4 = tracker.step(4, rgb, visible=True, box=box)
+        assert calls == 1
+        assert np.array_equal(m4, actor_mask)
+        assert sorted(tracker._session.output_dict_per_obj[0]["cond_frame_outputs"].keys()) == [0]
+    finally:
+        tracker.close()
+
+
+def test_really_hidden_person_emits_zeros_and_skips_later_inference(monkeypatch):
+    """When SAM 2 reports object_score <= 0 during visible=False, emit zeros and wait for return."""
+    model, processor = _tiny_sam2()
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    box = np.array([10.0, 10.0, 50.0, 50.0], dtype=np.float32)
+    actor_mask = np.zeros((64, 64), dtype=np.uint8)
+    actor_mask[10:50, 10:50] = 1
+
+    calls = 0
+    score = [8.0]
+    orig_forward = model.forward
+
+    def counting_forward(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_forward(*args, **kwargs)
+
+    monkeypatch.setattr(model, "forward", counting_forward)
+    monkeypatch.setattr("camera_flux.matte.tracker._decode_mask", lambda *_a: actor_mask.copy())
+    monkeypatch.setattr("camera_flux.matte.tracker._object_score", lambda _out: score[0])
+
+    tracker = Sam2Tracker(model, processor, device=torch.device("cpu"), dtype=torch.float32)
+    try:
+        tracker.step(0, rgb, visible=True, box=box)
+        assert calls == 1
+
+        # Person actually leaves / hides -> object_score drops negative.
+        calls = 0
+        score[0] = -3.0
+        assert not tracker.step(1, rgb, visible=False, box=None).any()
+        assert calls == 1
+
+        # Subsequent invisible frames skip SAM inference completely.
+        calls = 0
+        assert not tracker.step(2, rgb, visible=False, box=None).any()
+        assert calls == 0
+
+        # Return to visible=True re-prompts cleanly.
+        calls = 0
+        score[0] = 8.0
+        m3 = tracker.step(3, rgb, visible=True, box=box)
+        assert calls == 1 and m3.any()
+        assert sorted(tracker._session.output_dict_per_obj[0]["cond_frame_outputs"].keys()) == [0, 3]
+    finally:
+        tracker.close()
+
+
+def test_second_person_nearby_and_too_small_mask_recover_to_track_box(monkeypatch):
+    """If SAM 2 drifts to a nearby second person or shrinks to a speck, recover using the track box."""
+    model, processor = _tiny_sam2()
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    actor_box = np.array([4.0, 10.0, 30.0, 50.0], dtype=np.float32)
+
+    actor_mask = np.zeros((64, 64), dtype=np.uint8)
+    actor_mask[10:50, 4:30] = 1
+    other_person = np.zeros((64, 64), dtype=np.uint8)
+    other_person[10:50, 36:60] = 1  # second person nearby, IoU 0 with actor_box
+    tiny_speck = np.zeros((64, 64), dtype=np.uint8)
+    tiny_speck[12:14, 6:8] = 1      # 4 px inside 26x40=1040 px box -> 0.4% < 5%
+    tiny_speck[46:48, 26:28] = 1    # two corner specks give high bbox IoU but tiny area!
+
+    seq: list[np.ndarray] = []
+    calls = 0
+    orig_forward = model.forward
+
+    def counting_forward(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_forward(*args, **kwargs)
+
+    monkeypatch.setattr(model, "forward", counting_forward)
+    monkeypatch.setattr("camera_flux.matte.tracker._decode_mask", lambda *_a: seq.pop(0))
+
+    tracker = Sam2Tracker(model, processor, device=torch.device("cpu"), dtype=torch.float32)
+    try:
+        seq[:] = [actor_mask]
+        tracker.step(0, rgb, visible=True, box=actor_box)
+
+        # Normal frame with no loss -> single forward, no change.
+        calls = 0
+        seq[:] = [actor_mask]
+        assert np.array_equal(tracker.step(1, rgb, visible=True, box=actor_box), actor_mask)
+        assert calls == 1
+
+        # Drifts to second person nearby -> re-prompts, clears stale cond, recovers actor_mask.
+        calls = 0
+        seq[:] = [other_person, actor_mask]
+        assert np.array_equal(tracker.step(2, rgb, visible=True, box=actor_box), actor_mask)
+        assert calls == 2
+        assert sorted(tracker._session.output_dict_per_obj[0]["cond_frame_outputs"].keys()) == [2]
+
+        # Sparse specks inside box (high bbox IoU, <5% area) -> re-prompts and recovers actor_mask.
+        calls = 0
+        seq[:] = [tiny_speck, actor_mask]
+        assert np.array_equal(tracker.step(3, rgb, visible=True, box=actor_box), actor_mask)
+        assert calls == 2
+        assert sorted(tracker._session.output_dict_per_obj[0]["cond_frame_outputs"].keys()) == [3]
+
+        # If re-prompt returns empty while original wasn't empty, keep the non-empty original.
+        calls = 0
+        seq[:] = [tiny_speck, np.zeros((64, 64), dtype=np.uint8)]
+        assert np.array_equal(tracker.step(4, rgb, visible=True, box=actor_box), tiny_speck)
+        assert calls == 2
+    finally:
+        tracker.close()
+
+
+def _faked_tracker(monkeypatch, seq, **kwargs):
+    """Tracker whose decoded masks come from ``seq`` and whose object score is always high."""
+    model, processor = _tiny_sam2()
+    monkeypatch.setattr("camera_flux.matte.tracker._decode_mask", lambda *_a: seq.pop(0))
+    monkeypatch.setattr("camera_flux.matte.tracker._object_score", lambda _out: 9.0)
+    return Sam2Tracker(model, processor, device=torch.device("cpu"), dtype=torch.float32, **kwargs)
+
+
+def _rect(x0, x1, y0=10, y1=50):
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[y0:y1, x0:x1] = 1
+    return mask
+
+
+def test_low_iou_with_empty_reprompt_emits_empty_and_prompts_again(monkeypatch):
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    box = np.array([4.0, 10.0, 30.0, 50.0], dtype=np.float32)
+    actor, other, empty = _rect(4, 30), _rect(36, 60), _rect(0, 0)
+    seq = [actor, other, empty, actor]
+    tracker = _faked_tracker(monkeypatch, seq)
+    try:
+        tracker.step(0, rgb, visible=True, box=box)
+        assert not tracker.step(1, rgb, visible=True, box=box).any()
+        assert np.array_equal(tracker.step(2, rgb, visible=True, box=box), actor)
+        assert not seq
+        assert sorted(tracker._session.output_dict_per_obj[0]["cond_frame_outputs"].keys()) == [2]
+    finally:
+        tracker.close()
+
+
+def test_gap_ends_when_mask_jumps_to_someone_else(monkeypatch):
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    box = np.array([4.0, 10.0, 30.0, 50.0], dtype=np.float32)
+    seq = [_rect(4, 30), _rect(6, 32), _rect(36, 60)]
+    tracker = _faked_tracker(monkeypatch, seq)
+    try:
+        tracker.step(0, rgb, visible=True, box=box)
+        assert tracker.step(1, rgb, visible=False, box=None).any()
+        assert not tracker.step(2, rgb, visible=False, box=None).any()
+        assert not tracker.step(3, rgb, visible=False, box=None).any()  # no inference any more
+    finally:
+        tracker.close()
+
+
+def test_gap_keeps_fragments_but_is_capped(monkeypatch):
+    """Pieces seen through a fence lie inside the previous mask; a very long gap still ends."""
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    box = np.array([4.0, 10.0, 30.0, 50.0], dtype=np.float32)
+    fragments = _rect(4, 8) | _rect(20, 24)
+    seq = [_rect(4, 30), fragments, fragments, _rect(4, 30), fragments, fragments]
+    tracker = _faked_tracker(monkeypatch, seq, max_gap=2)
+    try:
+        tracker.step(0, rgb, visible=True, box=box)
+        assert tracker.step(1, rgb, visible=False, box=None).any()
+        assert tracker.step(2, rgb, visible=False, box=None).any()
+        assert not tracker.step(3, rgb, visible=False, box=None).any()
+        # A visible frame starts over with a full gap allowance.
+        tracker.step(4, rgb, visible=True, box=box)
+        assert tracker.step(5, rgb, visible=False, box=None).any()
+    finally:
+        tracker.close()

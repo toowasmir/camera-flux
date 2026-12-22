@@ -14,7 +14,7 @@ from camera_flux.pose._timeline import resample_positions, resample_rotations, s
 from camera_flux.pose.pipeline import (
     FLOOR_SOLE_CLEARANCE_M,
     REQUIRED_WEIGHT_FILES,
-    _run_anchored_contact_static,
+    _run_anchored_contact,
 )
 from camera_flux.types import ActorTrack, Camera, Clip, Motion, PoseResult, joint_positions
 
@@ -86,7 +86,7 @@ class _KnownSomaAdapter:
 
 
 @pytest.mark.parametrize("camera_mode", ["static", "background"])
-def test_full_pipeline_mocked_static_and_background(
+def test_full_pipeline_mocked_static_and_turning_camera(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     camera_mode: str,
@@ -159,9 +159,13 @@ def test_full_pipeline_mocked_static_and_background(
     yaw_w = np.linspace(-0.35, 0.45, gem_count)[:, None]
     g_wld_mat = Rotation.from_euler("y", yaw_w).as_matrix()
     g_wld_np = Rotation.from_matrix(g_wld_mat).as_rotvec().astype(np.float32)
-    g_cam_mat = np.einsum("ji,tjk->tik", r_true, g_wld_mat)
+    # In "background" mode the camera pans 25 degrees during the clip.
+    pan = np.linspace(0.0, 25.0, gem_count) if camera_mode == "background" else np.zeros(gem_count)
+    r_w2c = Rotation.from_euler("y", pan[:, None], degrees=True).as_matrix()
+    r_wc = r_true @ np.swapaxes(r_w2c, -1, -2)
+    g_cam_mat = np.einsum("tji,tjk->tik", r_wc, g_wld_mat)
     g_cam_np = Rotation.from_matrix(g_cam_mat).as_rotvec().astype(np.float32)
-    transl_cam_np = ((transl_wld_np - cam_pos_true[None, :]) @ r_true).astype(np.float32)
+    transl_cam_np = np.einsum("tji,tj->ti", r_wc, transl_wld_np - cam_pos_true).astype(np.float32)
 
     # Non-zero local body_pose angles (sweeping across time).
     body_pose_np = np.zeros((gem_count, 76, 3), dtype=np.float32)
@@ -198,7 +202,11 @@ def test_full_pipeline_mocked_static_and_background(
         patch("gem.common.pose2d.load_native77_detector", return_value=_FakeKP()),
         patch(
             "gem.inference.camera_motion.camera_motion",
-            return_value={"cam_angvel": torch.zeros((gem_count, 3)), "diagnostics": {}},
+            return_value={
+                "R_w2c": torch.from_numpy(r_w2c.astype(np.float32)),
+                "cam_angvel": torch.zeros((gem_count, 3)),
+                "diagnostics": {},
+            },
         ),
         patch("gem.pose.api.load_pose_checkpoint", return_value=object()),
         patch(
@@ -208,18 +216,19 @@ def test_full_pipeline_mocked_static_and_background(
         patch("gem.inference.motion.load_predictor", return_value=object()),
         patch("gem.inference.motion.run_motion", return_value=raw_motion_out),
         patch(
-            "camera_flux.pose.pipeline._run_anchored_contact_static",
-            side_effect=lambda _pc, pw, *_a, **_kw: pw,
-        ),
-        patch(
-            "gem.inference.postprocess.postprocess_motion_result",
-            return_value={**raw_motion_out, "postprocessing": {"ok": True}},
+            "camera_flux.pose.pipeline._run_anchored_contact",
+            side_effect=lambda _pc, pw, l, *_a, **_kw: (pw, (l[0, :, :4].numpy() > 0).reshape(-1, 2, 2).any(axis=-1)),
         ),
         patch(
             "camera_flux.pose.pipeline._build_soma_adapter",
             return_value=_KnownSomaAdapter(foot_lift_by_frame=foot_lift),
         ),
         patch("camera_flux.pose.pipeline._detector_device", return_value="cpu"),
+        # The fake keypoints are not a picture of this skeleton.
+        patch(
+            "camera_flux.pose.pipeline.refine_cam_root_to_kp2d",
+            return_value=np.zeros((gem_count, 3)),
+        ),
     ):
         result = estimate_motion(clip, tmp_path, weights, camera_mode=camera_mode)
 
@@ -260,10 +269,12 @@ def test_full_pipeline_mocked_static_and_background(
         result.motion.root_positions[-1, [0, 2]] - result.motion.root_positions[0, [0, 2]]
     )
     assert disp_xz > 0.8
+    # The same world trajectory comes out with a turning camera (heading is free).
     if camera_mode == "background":
         expected_root = resample_positions(transl_wld_np, sample_pos)
-        expected_xz = expected_root[:, [0, 2]] - expected_root[0, [0, 2]]
-        assert np.allclose(result.motion.root_positions[:, [0, 2]], expected_xz, atol=1e-3)
+        moved = np.linalg.norm(result.motion.root_positions[:, [0, 2]], axis=1)
+        expected = np.linalg.norm(expected_root[:, [0, 2]] - expected_root[0, [0, 2]], axis=1)
+        assert np.allclose(moved, expected, atol=0.05)
 
     # 4. Non-trivial resampled local joint rotations (catches identity mutation).
     expected_j1 = resample_rotations(
@@ -284,17 +295,13 @@ def test_full_pipeline_mocked_static_and_background(
     assert np.isclose(np.linalg.det(cam_r), 1.0, atol=1e-6)
     assert np.linalg.norm(cam_r - np.eye(3)) > 1.0
     assert np.linalg.norm(cam_r - np.diag([-1.0, -1.0, 1.0])) > 0.25
-    if camera_mode == "background":
-        assert np.allclose(cam_r, r_true, atol=0.05)
-        expected_cam_pos = cam_pos_true - np.array([transl_wld_np[0, 0], 0.0, transl_wld_np[0, 2]])
-        assert np.allclose(result.camera.position[[0, 2]], expected_cam_pos[[0, 2]], atol=0.08)
-    else:
-        # Static mode extracts gravity-aligned world_from_camera matching R_true's +Y axis.
-        assert np.allclose(cam_r[1], r_true[1], atol=1e-2)
-        assert result.camera.position[2] < -2.0
+    # Gravity-aligned: world up in the (mean) camera matches the true camera.
+    mean_true = Rotation.from_matrix(r_wc).mean().as_matrix()
+    assert np.allclose(cam_r[1], mean_true[1], atol=1e-2)
+    assert result.camera.position[2] < -2.0
 
 
-def test_run_anchored_contact_static_anchors_drift_and_runs_ccd():
+def test_run_anchored_contact_anchors_drift_and_runs_ccd():
     fps = 30.0
     t_count = 90
     times = np.arange(t_count, dtype=np.float64) / fps
@@ -325,7 +332,7 @@ def test_run_anchored_contact_static_anchors_drift_and_runs_ccd():
         return expected_pose
 
     with (
-        patch("camera_flux.pose.pipeline._build_soma_adapter", return_value=object()),
+        patch("camera_flux.pose.pipeline._build_soma_adapter", return_value=_KnownSomaAdapter()),
         patch("gem.motion.postprocess.api.PostprocessBody", return_value=object()),
         patch(
             "gem.motion.postprocess.contact.correct_static_translation",
@@ -336,7 +343,7 @@ def test_run_anchored_contact_static_anchors_drift_and_runs_ccd():
             side_effect=fake_correct_pose,
         ),
     ):
-        out = _run_anchored_contact_static(
+        out, fc_clean = _run_anchored_contact(
             params_wld,
             params_wld,
             logits,
@@ -345,6 +352,7 @@ def test_run_anchored_contact_static_anchors_drift_and_runs_ccd():
             fps,
             anchor_sigma_seconds=0.35,
         )
+    assert fc_clean.shape == (t_count, 2)
 
     assert len(seen_transl) == 1
     out_t = out["transl"][0].numpy()

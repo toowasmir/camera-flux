@@ -79,7 +79,8 @@ def extract_matte(
         count = 0
 
         try:
-            tracker = Sam2Tracker.from_weights(weights_dir)
+            # A detection gap longer than 2 s is not bridged.
+            tracker = Sam2Tracker.from_weights(weights_dir, max_gap=round(2 * clip.fps))
             edge_refiner = _create_refiner(refiner, weights_dir)
 
             for frame_idx, rgb in enumerate(_iter_clip_frames(clip)):

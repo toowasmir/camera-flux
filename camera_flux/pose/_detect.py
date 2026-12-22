@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import warnings
+from bisect import bisect_left
 from collections import defaultdict
 
 import numpy as np
@@ -20,6 +21,109 @@ logger = logging.getLogger(__name__)
 
 def _box_area(box: np.ndarray) -> float:
     return float(max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1]))
+
+
+def _is_duplicate(a: np.ndarray, b: np.ndarray, *, min_across: float = 0.75) -> bool:
+    """True when boxes ``(N, 4)`` of the same frames show one person tracked twice.
+
+    One box may be cut short by an obstacle (upper body against whole body), so the
+    test is: the smaller lies inside the larger, the horizontal span agrees and the
+    heads are level. People beside or behind each other fail at least one of these.
+    """
+    width = np.clip(np.minimum(a[:, 2], b[:, 2]) - np.maximum(a[:, 0], b[:, 0]), 0, None)
+    height = np.clip(np.minimum(a[:, 3], b[:, 3]) - np.maximum(a[:, 1], b[:, 1]), 0, None)
+    heights = np.minimum(a[:, 3] - a[:, 1], b[:, 3] - b[:, 1])
+    areas = np.minimum(
+        (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1]), (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    )
+    spans = np.maximum(a[:, 2], b[:, 2]) - np.minimum(a[:, 0], b[:, 0])
+    inside = width * height / np.maximum(areas, 1.0)
+    across = width / np.maximum(spans, 1.0)
+    head_offset = np.abs(a[:, 1] - b[:, 1]) / np.maximum(heights, 1.0)
+    return bool(
+        np.median(inside) >= 0.8
+        and np.median(across) >= min_across
+        and np.median(head_offset) <= 0.15
+    )
+
+
+def _continues(a: np.ndarray, b: np.ndarray, frames: int) -> bool:
+    """True when box ``b`` can be the person of box ``a``, ``frames`` frames apart.
+
+    Judged by the head and the width: an obstacle cuts off the lower end of a box.
+    """
+    if frames > 5:
+        return False
+    narrow, wide = sorted((float(a[2] - a[0]), float(b[2] - b[0])))
+    move = np.hypot(0.5 * float(b[0] + b[2] - a[0] - a[2]), float(b[1] - a[1]))
+    return bool(wide <= 1.4 * narrow and move <= 0.25 * wide * frames)
+
+
+def _linked_run(start: np.ndarray, start_k: int, keys: list[int], obs: dict) -> list[int]:
+    """The ``keys``, in the given order, up to the first one that breaks the chain."""
+    box, k, run = start, start_k, []
+    for key in keys:
+        if not _continues(box, obs[key], abs(key - k)):
+            break
+        box, k = obs[key], key
+        run.append(key)
+    return run
+
+
+def _meets(accepted: dict, cand: dict, key: int, edge: int) -> bool:
+    """True when the chain of ``cand``, at ``key``, arrives at the actor's box at ``edge``.
+
+    Either the boxes continue, or the second track has a box on that very frame which
+    continues its own and shows the same person as the actor's.
+    """
+    frames = abs(edge - key)
+    if _continues(cand[key], accepted[edge], frames):
+        return True
+    return (
+        edge in cand
+        and _continues(cand[key], cand[edge], frames)
+        and _is_duplicate(accepted[edge][None], cand[edge][None], min_across=0.6)
+    )
+
+
+def _gap_frames(accepted: dict, cand: dict, *, trusted: bool) -> tuple[list[int], list[int]]:
+    """Frames a second track of the actor may fill, and those confirmed from one side only.
+
+    Every filled run has to start at a box of the actor and go on without a break.
+    Unless the track is ``trusted`` (long seen together with the actor), the run
+    must also end at a box of the actor: both edges then confirm it.
+    """
+    known = sorted(accepted)
+    gaps: dict[int, list[int]] = defaultdict(list)
+    for k in sorted(cand):
+        if k not in accepted:
+            gaps[bisect_left(known, k)].append(k)
+    filled: list[int] = []
+    one_sided: list[int] = []
+    for right_i, keys in gaps.items():
+        left = known[right_i - 1] if right_i > 0 else None
+        right = known[right_i] if right_i < len(known) else None
+        ahead = [] if left is None else _linked_run(accepted[left], left, keys, cand)
+        back = [] if right is None else _linked_run(accepted[right], right, keys[::-1], cand)
+        both = (
+            left is not None
+            and right is not None
+            and len(ahead) == len(keys)
+            and _meets(accepted, cand, keys[-1], right)
+        )
+        # The same seen from the other end, when the track hands over at the left edge.
+        both = both or (
+            left is not None
+            and right is not None
+            and len(back) == len(keys)
+            and _meets(accepted, cand, keys[0], left)
+        )
+        if both or trusted:
+            run = sorted(set(ahead) | set(back))
+            filled.extend(run)
+            if not both:
+                one_sided.extend(run)
+    return filled, one_sided
 
 
 def _format_frame(frame_idx: int, fps: float | None) -> str:
@@ -68,6 +172,18 @@ def _stitch_lost_actor_tracks(
     accepted_spans: list[tuple[int, int, int]] = [(min(primary_obs), max(primary_obs), primary_id)]
 
     remaining = [tid for tid in by_tid if tid != primary_id]
+    rate = fps if fps is not None and fps > 0 else 30.0
+    unsure: set[int] = set()  # sample positions that may show somebody else
+
+    def _runs(keys) -> list[tuple[int, int]]:
+        runs: list[list[int]] = []
+        for k in sorted(keys):
+            if runs and runs[-1][1] == k - 1:
+                runs[-1][1] = k
+            else:
+                runs.append([k, k])
+        return [(s, e) for s, e in runs]
+
 
     def _nearest_segment_gap(cand_start: int, cand_end: int) -> tuple[int, int, int, int] | None:
         """Return ``(gap, ref_k, cand_k, seg_end_k)`` for nearest non-overlapping segment, or None if overlapping."""
@@ -123,6 +239,17 @@ def _stitch_lost_actor_tracks(
         c_start, c_end = min(cand_obs), max(cand_obs)
         remaining.remove(cand_id)
 
+        # A join is doubtful after a long absence, when the box jumps, or when it
+        # hangs on a part that is doubtful itself. Judged now, on the boxes before any
+        # gap is filled: a filled gap may lead to this very part and confirms nothing.
+        frames = abs(sample_indices[cand_k] - sample_indices[ref_k])
+        if (
+            ref_k in unsure
+            or frames - 1 >= 0.5 * rate
+            or not _continues(accepted[ref_k], cand_obs[cand_k], min(frames, 5))
+        ):
+            unsure.update(cand_obs)
+
         join_span = _format_span(sample_indices[c_start], sample_indices[c_end], fps)
         ref_when = _format_frame(sample_indices[ref_k], fps)
         direction = "before" if c_end < ref_k else "after"
@@ -130,12 +257,44 @@ def _stitch_lost_actor_tracks(
             f"Re-acquired actor track ID {cand_id} and joined it into primary track "
             f"ID {primary_id} at {join_span} ({direction} {ref_when})."
         )
-        logger.warning(msg)
-        warnings.warn(msg, UserWarning, stacklevel=2)
+        logger.info(msg)
 
         accepted.update(cand_obs)
         accepted_ids.append(cand_id)
         accepted_spans.append((c_start, c_end, cand_id))
+
+    # A second tracker ID on the actor fills the frames where the first one has no box.
+    for cand_id in sorted(remaining, key=lambda tid: min(by_tid[tid])):
+        cand_obs = by_tid[cand_id]
+        common = sorted(k for k in cand_obs if k in accepted)
+        if not common:
+            continue
+        pair = (np.stack([accepted[k] for k in common]), np.stack([cand_obs[k] for k in common]))
+        # Two shared frames or more are a second track; one is only a hand-over, which
+        # both ends of the run must confirm.
+        clear = len(common) >= 2 and _is_duplicate(*pair)
+        if not clear and not (len(common) == 1 and _is_duplicate(*pair, min_across=0.6)):
+            continue
+        # Half a second together is enough to follow the second track from one side.
+        missing, one_sided = _gap_frames(
+            accepted, cand_obs, trusted=clear and len(common) >= 0.5 * rate
+        )
+        if not missing:
+            continue
+        unsure.update(one_sided)
+        # A run that leads to a doubtful part is as doubtful as that part.
+        for run in _runs(missing):
+            if run[0] - 1 in unsure or run[1] + 1 in unsure:
+                unsure.update(range(run[0], run[1] + 1))
+        accepted.update((k, cand_obs[k]) for k in missing)
+        accepted_ids.append(cand_id)
+        remaining.remove(cand_id)
+        span = _format_span(sample_indices[missing[0]], sample_indices[missing[-1]], fps)
+        msg = (
+            f"Track ID {cand_id} is a second track of the actor; it filled "
+            f"{len(missing)} frame(s) without a box at {span}."
+        )
+        logger.info(msg)
 
     primary_start, primary_end = min(primary_obs), max(primary_obs)
 
@@ -169,6 +328,8 @@ def _stitch_lost_actor_tracks(
         else:
             _, ref_k, cand_k, _ = nearest
             reason = _check_match(accepted[ref_k], cand_obs[cand_k]) or "unmatched"
+        if blocked_match:
+            unsure.update(range(c_start, c_end + 1))
         span = _format_span(sample_indices[c_start], sample_indices[c_end], fps)
         unjoined_notes.append(f"ID {cand_id} at {span} ({reason})")
 
@@ -178,8 +339,31 @@ def _stitch_lost_actor_tracks(
             + "; ".join(unjoined_notes)
             + "."
         )
-        logger.warning(msg)
-        warnings.warn(msg, UserWarning, stacklevel=2)
+        logger.info(msg)
+
+    def _seconds(spans: list[tuple[int, int]]) -> str:
+        return ", ".join(
+            f"{sample_indices[s] / rate:.1f} s to {(sample_indices[e] + 1) / rate:.1f} s"
+            for s, e in spans
+        )
+
+    if unsure:
+        warnings.warn(
+            "Another person may have been taken for the actor. "
+            f"Check the result from {_seconds(_runs(unsure))}.",
+            UserWarning,
+            stacklevel=2,
+        )
+    absent = _runs(k for k in range(len(per_sample)) if k not in accepted)
+    long_absent = [
+        (s, e) for s, e in absent if sample_indices[e] + 1 - sample_indices[s] >= 0.5 * rate
+    ]
+    if long_absent:
+        warnings.warn(
+            f"The actor was not found from {_seconds(long_absent)}; the movement there is a guess.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return accepted, accepted_ids
 

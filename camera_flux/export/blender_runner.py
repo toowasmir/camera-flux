@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import re
 import subprocess
@@ -210,23 +211,120 @@ def _validate_camera(camera: Camera) -> None:
         )
 
 
-def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None:
-    """Export ``motion`` and static ``camera`` to an FBX file via Blender subprocess."""
-    out_path = Path(path)
+def validate_blender_exe(blender: Path) -> Path:
+    """Validate that ``blender`` exists and return it as a ``Path``."""
     blender_exe = Path(blender)
     if not blender_exe.is_file():
         raise CameraFluxError(
             f"Blender executable not found: {blender_exe}. Install Blender 4.5 or newer."
         )
+    return blender_exe
+
+
+def write_job_json(job_path: Path, job: dict) -> None:
+    """Write a Blender job JSON file with clear disk-full / permission errors."""
+    try:
+        job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
+            raise CameraFluxError(
+                f"Disk is full while writing Blender job file in {job_path.parent}. "
+                "Free up disk space and try again."
+            ) from exc
+        raise CameraFluxError(
+            f"Could not write Blender job file {job_path}: {exc}. "
+            "Check free disk space and permissions."
+        ) from exc
+
+
+def run_blender(
+    blender: Path,
+    script: Path,
+    job_path: Path,
+    *,
+    sentinel_path: Path | None = None,
+    output_path: Path | None = None,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+    extra_flags: tuple[str, ...] = (),
+    label: str = "Blender operation",
+) -> subprocess.CompletedProcess[str]:
+    """Run ``script`` inside Blender in background mode with strict failure detection."""
+    blender_exe = validate_blender_exe(blender)
+    if not script.is_file():
+        raise CameraFluxError(f"Blender script not found: {script}.")
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    cmd = [
+        str(blender_exe),
+        "--background",
+        "--factory-startup",
+        "--offline-mode",
+        *extra_flags,
+        "--python-exit-code",
+        "1",
+        "--python",
+        str(script),
+        "--",
+        str(job_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout_s,
+            check=False,
+            creationflags=_subprocess_creationflags(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CameraFluxError(
+            f"{label} timed out after {timeout_s:.0f} seconds."
+        ) from exc
+    except OSError as exc:
+        raise CameraFluxError(
+            f"Could not start Blender at {blender_exe}: {exc}."
+        ) from exc
+
+    ok_marker = (
+        True
+        if sentinel_path is None
+        else (sentinel_path.is_file() and sentinel_path.read_text(encoding="utf-8").strip() == "OK")
+    )
+    out_ok = (
+        True
+        if output_path is None
+        else (output_path.is_file() and output_path.stat().st_size > 0)
+    )
+    if proc.returncode != 0 or not ok_marker or not out_ok:
+        combined_err = f"{proc.stderr}\n{proc.stdout}"
+        logging.getLogger(__name__).debug("%s failed (exit %s):\n%s", label, proc.returncode, combined_err)
+        for line in combined_err.splitlines():
+            if line.startswith("CAMERA_FLUX_ERROR:"):
+                clean = line.split(":", 1)[1].strip()
+                if clean:
+                    raise CameraFluxError(clean)
+        detail = _extract_error_tail(proc.stdout, proc.stderr)
+        raise CameraFluxError(
+            f"{label} failed (exit code {proc.returncode}):\n{detail}"
+        )
+    return proc
+
+
+def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None:
+    """Export ``motion`` and static ``camera`` to an FBX file via Blender subprocess."""
+    out_path = Path(path)
+    blender_exe = validate_blender_exe(blender)
     if not _SCRIPT_PATH.is_file():
         raise CameraFluxError(f"Blender export script not found: {_SCRIPT_PATH}.")
     _validate_camera(camera)
 
     ensure_parent_dir(out_path)
     tmp_fbx: Path | None = create_exclusive_temp(out_path, suffix=".fbx")
-
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
 
     try:
         with tempfile.TemporaryDirectory(prefix="camera_flux_fbx_") as work_str:
@@ -249,58 +347,16 @@ def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None
                     "position": [float(v) for v in camera.position],
                 },
             }
-            try:
-                job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
-            except OSError as exc:
-                if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
-                    raise CameraFluxError(
-                        f"Disk is full while writing Blender job file in {work_dir}. "
-                        "Free up disk space and try again."
-                    ) from exc
-                raise CameraFluxError(
-                    f"Could not write Blender job file {job_path}: {exc}. "
-                    "Check free disk space and permissions."
-                ) from exc
-
-            cmd = [
-                str(blender_exe),
-                "--background",
-                "--factory-startup",
-                "--offline-mode",
-                "--python-exit-code",
-                "1",
-                "--python",
-                str(_SCRIPT_PATH),
-                "--",
-                str(job_path),
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=env,
-                    timeout=_DEFAULT_TIMEOUT_S,
-                    check=False,
-                    creationflags=_subprocess_creationflags(),
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise CameraFluxError(
-                    f"Blender FBX export timed out after {_DEFAULT_TIMEOUT_S:.0f} seconds."
-                ) from exc
-            except OSError as exc:
-                raise CameraFluxError(
-                    f"Could not start Blender at {blender_exe}: {exc}."
-                ) from exc
-
-            ok_marker = sentinel_path.is_file() and sentinel_path.read_text(encoding="utf-8").strip() == "OK"
-            if proc.returncode != 0 or not ok_marker or not tmp_fbx.is_file() or tmp_fbx.stat().st_size == 0:
-                detail = _extract_error_tail(proc.stdout, proc.stderr)
-                raise CameraFluxError(
-                    f"Blender FBX export failed (exit code {proc.returncode}):\n{detail}"
-                )
+            write_job_json(job_path, job)
+            run_blender(
+                blender_exe,
+                _SCRIPT_PATH,
+                job_path,
+                sentinel_path=sentinel_path,
+                output_path=tmp_fbx,
+                timeout_s=_DEFAULT_TIMEOUT_S,
+                label="Blender FBX export",
+            )
 
             replace_atomic(tmp_fbx, out_path)
             tmp_fbx = None

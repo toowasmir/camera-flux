@@ -20,15 +20,17 @@ from camera_flux.types import ActorTrack, Camera, CameraFluxError, Clip, Motion,
 from ._convert import (
     build_intrinsics,
     build_motion,
-    derive_static_camera,
     extract_soma_rig,
-    fit_fixed_world_from_camera,
     rotvec_to_matrix,
     smooth_depth_preserve_rays,
 )
+from ._camera_motion import measure_camera_motion
 from ._detect import detect_track_strided
 from ._floor import contact_mask_from_logits, remove_floor_drift
 from ._frames import LazyResampledFrames
+from ._jump import blend_contact_and_flight, filter_airborne_contacts, refine_cam_root_to_kp2d
+from ._limbs import smooth_uncertain_joint_rotations, warn_hidden_limbs
+from ._root import camera_path, mean_rotation, world_from_camera_rotations
 from ._timeline import (
     GEMX_FPS,
     resample_boxes,
@@ -46,14 +48,22 @@ ENABLE_POSTPROCESS = True
 # Run YOLOX on every frame when using GPU; strided CPU detection lagged fast arms.
 DETECT_STRIDE = 1
 
-# Slow Gaussian floor-height smoother (seconds) over foot-contact frames.
-FLOOR_SIGMA_SECONDS = 0.35
+# Gaussian floor-height smoother (seconds) over foot-contact frames. Longer values leave
+# feet hanging where the floor changes (camera tilt error, depth drift).
+FLOOR_SIGMA_SECONDS = 0.2
 
 # Small upward clearance (m) so foot-joint centers stay at or above y = 0.
 FLOOR_SOLE_CLEARANCE_M = 0.008
 
-# Gentle ray-preserving camera-space depth smoother (seconds) for static camera mode.
+# Gentle ray-preserving camera-space depth smoother (seconds).
 DEPTH_SMOOTH_SIGMA_SECONDS = 0.12
+
+# Airborne false-contact height cutoff (m) above camera-space floor baseline.
+AIRBORNE_CONTACT_HEIGHT_M = 0.10
+
+# Smooth flight-vs-contact blend parameters (30 Hz frames).
+JUMP_MIN_FLIGHT_FRAMES = 6
+JUMP_RAMP_SIGMA_FRAMES = 2.0
 
 # High-pass anchor (seconds) blending GEM-X's contact-locked root translation
 # with the fixed-camera trajectory in (X, Z) so feet stay locked without drifting
@@ -62,6 +72,12 @@ STATIC_ANCHOR_SIGMA_SECONDS = 0.35
 
 # Fail loudly if the tracked primary actor is visible in fewer than half of the frames.
 MIN_ACTOR_VISIBLE_FRACTION = 0.5
+
+# 2D keypoints counted as seen, and how many two frames must share to be compared.
+SEEN_CONFIDENCE = 0.5
+MIN_SHARED_JOINTS = 6
+
+SLOW_DETECTION = "Finding the actor runs without the graphics card, so it is much slower."
 
 # Edge margin (clip px) and minimum mean 2D keypoint confidence for static-camera fit.
 STATIC_FIT_EDGE_MARGIN_PX = 4.0
@@ -182,16 +198,8 @@ def _create_detector(det_opts: dict[str, Any]):
                     "Verify weights/yolox/yolox_x.onnx is complete and valid."
                 ) from exc
             raise
-        logger.warning(
-            "ONNX Runtime CUDA failed for YOLOX (%s). Falling back to CPU detection, "
-            "which is much slower (~0.85 s/frame).",
-            exc,
-        )
-        print(
-            f"Warning: ONNX Runtime CUDA failed for YOLOX ({exc}). "
-            "Falling back to CPU detection, which is much slower (~0.85 s/frame).",
-            flush=True,
-        )
+        logger.info("ONNX Runtime CUDA failed for YOLOX (%s); using the CPU.", exc)
+        _warn(SLOW_DETECTION)
         fallback_opts = {**det_opts, "device": "cpu"}
         try:
             return YOLOXONNX(checkpoint, **fallback_opts), "cpu"
@@ -214,23 +222,16 @@ def _detector_device(torch_device: str) -> str:
         ort = _configure_onnxruntime()
         if "CUDAExecutionProvider" in ort.get_available_providers():
             return "cuda"
-        msg = (
-            "ONNX Runtime CUDAExecutionProvider is unavailable. "
-            "Falling back to CPU person detection, which is much slower (~0.85 s/frame)."
-        )
+        logger.info("ONNX Runtime CUDAExecutionProvider is unavailable; using the CPU.")
     except Exception as exc:
-        msg = (
-            f"Could not query ONNX Runtime CUDA provider ({exc}). "
-            "Falling back to CPU person detection, which is much slower (~0.85 s/frame)."
-        )
-    logger.warning(msg)
-    print(f"Warning: {msg}", flush=True)
+        logger.info("Could not query ONNX Runtime CUDA provider (%s); using the CPU.", exc)
+    _warn(SLOW_DETECTION)
     return "cpu"
 
 
 def _load_gemx_config(
     weights_dir: Path,
-    camera_mode: Literal["static", "background"],
+    camera_mode: Literal["auto", "static", "background"],
     intrinsics: np.ndarray,
     *,
     detector_device: str = "cpu",
@@ -312,12 +313,14 @@ def _static_fit_frame_mask(
 
     needed = min(t_count, min_frames)
     if int(mask.sum()) < needed:
-        msg = (
-            f"Only {int(mask.sum())}/{t_count} frames are uncropped and high-confidence "
-            f"for the static camera fit (need {needed}); falling back to all frames."
+        logger.info(
+            "Only %d/%d frames are uncropped and high-confidence for the camera fit "
+            "(need %d); using all frames.", int(mask.sum()), t_count, needed
         )
-        logger.warning(msg)
-        warnings.warn(msg, UserWarning, stacklevel=2)
+        _warn(
+            "The actor is cut off or hard to see in most of the video, "
+            "so their position may be inexact."
+        )
         return np.ones(t_count, dtype=bool), True
     return mask, False
 
@@ -348,38 +351,51 @@ def _shift_world_origin(
     return shifted_motion, shifted_camera, offset
 
 
-def _apply_static_camera_root(
+def _apply_camera_root(
     params_cam: dict[str, Any],
     params_wld_rollout: dict[str, Any],
     fps: float,
+    r_w2c: np.ndarray,
     *,
     depth_smooth_sigma_seconds: float = DEPTH_SMOOTH_SIGMA_SECONDS,
     frame_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, Any], np.ndarray]:
-    """Map camera-space root and global orientation through one fixed ``world_from_camera``."""
+    """Map camera-space root and global orientation through ``world_from_camera`` per frame.
+
+    The camera centre is left at the origin; ``camera_path`` finds it later.
+    """
     import torch
 
     g_cam = params_cam["global_orient"][0].detach().cpu().numpy()
     g_wld = params_wld_rollout["global_orient"][0].detach().cpu().numpy()
     t_cam = params_cam["transl"][0].detach().cpu().numpy()
 
-    r_static = fit_fixed_world_from_camera(g_cam, g_wld, frame_mask=frame_mask)
+    r_wc = world_from_camera_rotations(g_cam, g_wld, r_w2c, frame_mask=frame_mask)
     t_cam_smooth = smooth_depth_preserve_rays(
         t_cam, fps, sigma_seconds=depth_smooth_sigma_seconds
     )
-    r_body_w = np.einsum("ij,tjk->tik", r_static, rotvec_to_matrix(g_cam))
-    g_w_static = Rotation.from_matrix(r_body_w).as_rotvec().astype(np.float32)
-    t_w_static = (t_cam_smooth @ r_static.T).astype(np.float32)
+    r_body_w = r_wc @ rotvec_to_matrix(g_cam)
+    g_w = Rotation.from_matrix(r_body_w).as_rotvec().astype(np.float32)
+    t_w = np.einsum("tij,tj->ti", r_wc, t_cam_smooth).astype(np.float32)
 
-    params_static = {
+    params = {
         **params_cam,
-        "global_orient": torch.from_numpy(g_w_static).unsqueeze(0),
-        "transl": torch.from_numpy(t_w_static).unsqueeze(0),
+        "global_orient": torch.from_numpy(g_w).unsqueeze(0),
+        "transl": torch.from_numpy(t_w).unsqueeze(0),
     }
-    return params_static, r_static
+    return params, r_wc
 
 
-def _run_anchored_contact_static(
+def _clean_airborne_logits(static_conf_logits, fc_clean: np.ndarray):
+    """Clone contact logits and force dropped airborne foot flags strongly negative."""
+    clean_t = static_conf_logits.detach().clone()
+    clean_np = clean_t[0].cpu().numpy()
+    clean_np[~fc_clean[:, 0], 0:2] = np.minimum(clean_np[~fc_clean[:, 0], 0:2], -5.0)
+    clean_np[~fc_clean[:, 1], 2:4] = np.minimum(clean_np[~fc_clean[:, 1], 2:4], -5.0)
+    return clean_t
+
+
+def _run_anchored_contact(
     params_cam: dict[str, Any],
     params_wld: dict[str, Any],
     static_conf_logits,
@@ -387,38 +403,121 @@ def _run_anchored_contact_static(
     device: str,
     fps: float,
     *,
-    anchor_sigma_seconds: float = STATIC_ANCHOR_SIGMA_SECONDS,
-) -> dict[str, Any]:
-    """Keep GEM-X contact-locked (X, Z) micro-motion anchored to the static camera, then CCD IK."""
+    anchor_sigma_seconds: float | None = STATIC_ANCHOR_SIGMA_SECONDS,
+) -> tuple[dict[str, Any], np.ndarray]:
+    """Drop airborne false contacts, lock planted feet, then CCD IK.
+
+    With ``anchor_sigma_seconds`` the slow (X, Z) path stays that of the camera-based input,
+    which is right while the camera does not travel; None keeps the foot-locked path.
+    """
     import torch
     from gem.motion.postprocess.api import PostprocessBody, ieee_geometry
     from gem.motion.postprocess.contact import correct_static_pose, correct_static_translation
 
     t_w_cam = params_wld["transl"][0].detach().cpu().numpy().astype(np.float64)
+    fc_orig = contact_mask_from_logits(static_conf_logits[0].detach().cpu().numpy())
     adapter = _build_soma_adapter(soma_dir, device)
     try:
+        joints_w_cam = _evaluate_joints(adapter, params_wld, device)
+        fc_clean = filter_airborne_contacts(
+            fc_orig, joints_w_cam, max_height_m=AIRBORNE_CONTACT_HEIGHT_M
+        )
+        clean_logits_t = _clean_airborne_logits(static_conf_logits, fc_clean)
+
         body = PostprocessBody(adapter)
         world = {k: v.detach().to(device) for k, v in params_wld.items()}
-        logits = static_conf_logits.detach().to(device)
+        logits = clean_logits_t.to(device)
         dev_type = device.type if isinstance(device, torch.device) else torch.device(device).type
         with torch.inference_mode(), ieee_geometry(), torch.autocast(dev_type, enabled=False):
             t_locked_t = correct_static_translation(world, logits, body)
             t_locked = t_locked_t[0].detach().cpu().numpy().astype(np.float64)
-            delta_xz = t_locked[:, [0, 2]] - t_w_cam[:, [0, 2]]
-            sigma_frames = max(1.0, float(anchor_sigma_seconds) * float(fps))
-            low_xz = gaussian_filter1d(delta_xz, sigma=sigma_frames, axis=0, mode="nearest")
             t_anchored = t_locked.copy()
-            t_anchored[:, [0, 2]] = t_locked[:, [0, 2]] - low_xz
+            if anchor_sigma_seconds is not None:
+                delta_xz = t_locked[:, [0, 2]] - t_w_cam[:, [0, 2]]
+                sigma_frames = max(1.0, float(anchor_sigma_seconds) * float(fps))
+                low_xz = gaussian_filter1d(delta_xz, sigma=sigma_frames, axis=0, mode="nearest")
+                t_anchored[:, [0, 2]] -= low_xz
             world["transl"] = torch.from_numpy(t_anchored.astype(np.float32)).unsqueeze(0).to(device)
             corrected_pose = correct_static_pose(world, logits, body)
-        return {
-            **params_wld,
-            "transl": torch.from_numpy(t_anchored.astype(np.float32)).unsqueeze(0),
-            "body_pose": corrected_pose.detach().cpu(),
-        }
+        return (
+            {
+                **params_wld,
+                "transl": torch.from_numpy(t_anchored.astype(np.float32)).unsqueeze(0),
+                "body_pose": corrected_pose.detach().cpu(),
+            },
+            fc_clean,
+        )
     finally:
         del adapter
         _free_memory()
+
+
+def _warn(message: str) -> None:
+    """Tell the user. Only ``warnings``: a logger warning beside it would print it twice."""
+    warnings.warn(message, UserWarning, stacklevel=2)
+
+
+def _same_body(a: np.ndarray, b: np.ndarray) -> bool:
+    """True when keypoints ``(J, 3)`` of two neighbouring frames can be one person."""
+    both = (a[:, 2] >= SEEN_CONFIDENCE) & (b[:, 2] >= SEEN_CONFIDENCE)
+    if both.sum() < MIN_SHARED_JOINTS:
+        return False
+    before, after = a[both, :2], b[both, :2]
+    size_a = float(np.linalg.norm(np.ptp(before, axis=0)))
+    size_b = float(np.linalg.norm(np.ptp(after, axis=0)))
+    small, large = sorted((size_a, size_b))
+    move = float(np.median(np.linalg.norm(after - before, axis=1)))
+    return small > 1.0 and large <= 1.35 * small and move <= 0.2 * size_a
+
+
+def _on_somebody_else(keypoints: np.ndarray, boxes: np.ndarray | None) -> bool:
+    """True when the seen joints lie in the box of a person who is not the actor."""
+    points = keypoints[keypoints[:, 2] >= SEEN_CONFIDENCE, :2]
+    if boxes is None or len(points) == 0:
+        return False
+    return any(
+        ((points >= box[:2]) & (points <= box[2:])).all(axis=1).mean() >= 0.8 for box in boxes
+    )
+
+
+def _clip_confidence(
+    keypoints: np.ndarray,
+    observed: np.ndarray,
+    sample_pos: np.ndarray,
+    others: list[np.ndarray] | None,
+    joints: int,
+    size: tuple[int, int],
+) -> np.ndarray | None:
+    """2D keypoint confidence ``(T, J)`` on the clip timeline.
+
+    A frame without a detector box keeps it as long as its keypoints continue, frame by
+    frame, from those of a detected frame and do not sit on another person (``others``:
+    their boxes per frame). 0 otherwise, and for joints outside the picture of ``size``.
+    """
+    kp = np.asarray(keypoints, dtype=np.float64)
+    if kp.ndim != 3 or kp.shape[1] != joints or kp.shape[2] < 3:
+        return None
+    kp = np.nan_to_num(kp)
+    seen = np.clip(kp[:, :, 2], 0.0, 1.0)
+    seen[((kp[:, :, :2] < 0) | (kp[:, :, :2] >= size)).any(axis=2)] = 0.0
+    points = np.concatenate([kp[:, :, :2], seen[:, :, None]], axis=2)
+
+    observed = np.asarray(observed, dtype=bool)
+    usable = observed.copy()
+    for step in (1, -1):
+        previous = None  # last frame of an unbroken chain from a detected one
+        for t in range(len(kp))[::step]:
+            if observed[t] or (
+                previous is not None
+                and _same_body(points[previous], points[t])
+                and not _on_somebody_else(points[t], None if others is None else others[t])
+            ):
+                usable[t] = True
+                previous = t
+            else:
+                previous = None
+    seen[~usable] = 0.0
+    return np.clip(resample_positions(seen, sample_pos), 0.0, 1.0).astype(np.float32)
 
 
 def _check_track_visibility(observed_primary: np.ndarray) -> None:
@@ -451,7 +550,7 @@ def _run_pipeline(
     work_dir: Path,
     weights_dir: Path,
     *,
-    camera_mode: Literal["static", "background"] = "static",
+    camera_mode: Literal["auto", "static", "background"] = "auto",
     focal_px: float | None = None,
     device: str | None = None,
     detect_stride: int = DETECT_STRIDE,
@@ -466,14 +565,13 @@ def _run_pipeline(
     from gem.inference.body_video import body_release, extract_body_features
     from gem.inference.camera_motion import camera_motion
     from gem.inference.motion import load_predictor, run_motion
-    from gem.inference.postprocess import postprocess_motion_result
     from gem.motion.api import MotionConditionSpec
     from gem.motion.frontend.joint_sets import get_observation_schema
     from gem.pose.api import load_pose_checkpoint
 
-    if camera_mode not in ("static", "background"):
+    if camera_mode not in ("auto", "static", "background"):
         raise CameraFluxError(
-            f"Unsupported camera_mode {camera_mode!r}. Use 'static' or 'background'."
+            f"Unsupported camera_mode {camera_mode!r}. Use 'auto', 'static' or 'background'."
         )
     if clip.frame_count <= 0:
         raise CameraFluxError("The input clip has no frames.")
@@ -584,17 +682,32 @@ def _run_pipeline(
                 _free_memory()
             notify("keypoints_done")
 
-            # 3. Camera rotation (explicit mode; never fall back silently)
+            # 3. Camera rotation. "auto" measures first; only explicit "background" raises.
             notify("camera_start")
-            try:
-                camera_out = camera_motion(
+            used_mode = camera_mode
+            if camera_mode == "auto":
+                state, shift = measure_camera_motion(frames, tracks.boxes_xyxy)
+                diagnostics["camera_state"] = state
+                diagnostics["camera_shift"] = shift
+                used_mode = "background" if state == "moved" else "static"
+                if state == "unknown":
+                    _warn(
+                        "Could not tell whether the camera moved (too little visible background). "
+                        "It is treated as a static camera."
+                    )
+
+            def estimate_rotations(mode: str):
+                return camera_motion(
                     frames,
                     intrinsics_np,
                     tracks.boxes_xyxy,
-                    mode=camera_mode,
+                    mode=mode,
                     keypoints=keypoints.numpy(),
                     **config.get("camera", {}).get("options", {}),
                 )
+
+            try:
+                camera_out = estimate_rotations(used_mode)
             except ValueError as exc:
                 if camera_mode == "background":
                     raise CameraFluxError(
@@ -602,7 +715,15 @@ def _run_pipeline(
                         "Use camera_mode='static' for a tripod clip, or choose a segment with "
                         "more visible textured background."
                     ) from exc
-                raise
+                if camera_mode != "auto" or used_mode == "static":
+                    raise
+                _warn(
+                    "The camera moved, but its movement could not be followed in the background. "
+                    "It is treated as a static camera, so heights and positions may be wrong."
+                )
+                used_mode = "static"
+                camera_out = estimate_rotations(used_mode)
+            diagnostics["used_camera_mode"] = used_mode
             notify("camera_done", {"camera_diagnostics": camera_out["diagnostics"]})
 
             # 4. Frozen body Pose features (DINOv3-H+)
@@ -681,58 +802,44 @@ def _run_pipeline(
                 },
             )
 
-        # 6. Postprocessing + world-frame assembly
+        # 6. World-frame assembly and contact postprocessing, the same for every camera
         params_cam = motion_result_raw["pred_soma_params_incam"]
         params_wld_rollout = motion_result_raw["pred_soma_params_global"]
         logits_t = motion_result_raw["static_conf_logits"]
-        r_static_fixed: np.ndarray | None = None
-        fit_mask: np.ndarray | None = None
+        moving = used_mode == "background"
+        foot_contact_clean: np.ndarray | None = None
 
-        if camera_mode == "static":
-            fit_mask, fit_fallback = _static_fit_frame_mask(
-                tracks.boxes_xyxy,
-                keypoints.detach().cpu().numpy(),
-                tracks.observed_primary,
-                clip.width,
-                clip.height,
-            )
-            diagnostics["static_fit_frames"] = int(fit_mask.sum())
-            diagnostics["static_fit_fallback"] = fit_fallback
-            params_wld, r_static_fixed = _apply_static_camera_root(
+        fit_mask, fit_fallback = _static_fit_frame_mask(
+            tracks.boxes_xyxy,
+            keypoints.detach().cpu().numpy(),
+            tracks.observed_primary,
+            clip.width,
+            clip.height,
+        )
+        diagnostics["static_fit_frames"] = int(fit_mask.sum())
+        diagnostics["static_fit_fallback"] = fit_fallback
+        r_w2c = np.asarray(camera_out["R_w2c"], dtype=np.float64)
+        params_wld, r_wc = _apply_camera_root(
+            params_cam,
+            params_wld_rollout,
+            GEMX_FPS,
+            r_w2c,
+            frame_mask=fit_mask,
+        )
+        t_w_cam_30 = params_wld["transl"][0].detach().cpu().numpy().astype(np.float64)
+        if ENABLE_POSTPROCESS and gem_count >= 2:
+            notify("postprocess_start")
+            params_wld, foot_contact_clean = _run_anchored_contact(
                 params_cam,
-                params_wld_rollout,
+                params_wld,
+                logits_t,
+                soma_dir,
+                device,
                 GEMX_FPS,
-                frame_mask=fit_mask,
+                anchor_sigma_seconds=None if moving else STATIC_ANCHOR_SIGMA_SECONDS,
             )
-            t_w_cam_30 = params_wld["transl"][0].detach().cpu().numpy().astype(np.float64)
-            if ENABLE_POSTPROCESS and gem_count >= 2:
-                notify("postprocess_start")
-                params_wld = _run_anchored_contact_static(
-                    params_cam,
-                    params_wld,
-                    logits_t,
-                    soma_dir,
-                    device,
-                    GEMX_FPS,
-                )
-                params_cam = {**params_cam, "body_pose": params_wld["body_pose"]}
-                notify("postprocess_done")
-            raw_params_wld = params_wld_rollout
-        else:
-            t_w_cam_30 = None
-            raw_params_wld = params_wld_rollout
-            if ENABLE_POSTPROCESS and gem_count >= 2:
-                notify("postprocess_start")
-                motion_result = postprocess_motion_result(
-                    motion_result_raw, soma_assets=soma_dir, device=device
-                )
-                diagnostics["postprocessing"] = motion_result.get("postprocessing")
-                params_cam = motion_result["pred_soma_params_incam"]
-                params_wld = motion_result["pred_soma_params_global"]
-                _free_memory()
-                notify("postprocess_done")
-            else:
-                params_wld = params_wld_rollout
+            params_cam = {**params_cam, "body_pose": params_wld["body_pose"]}
+            notify("postprocess_done")
 
         # 7. SOMA forward kinematics & rest rig for this actor
         notify("soma_fk_start")
@@ -740,7 +847,7 @@ def _run_pipeline(
         try:
             joints_cam = _evaluate_joints(adapter, params_cam, device)
             joints_world = _evaluate_joints(adapter, params_wld, device)
-            joints_world_raw = _evaluate_joints(adapter, raw_params_wld, device)
+            joints_world_raw = _evaluate_joints(adapter, params_wld_rollout, device)
             joint_names, parents, rest_positions, rest_orientations = extract_soma_rig(
                 adapter,
                 params_wld["identity_coeffs"],
@@ -760,10 +867,15 @@ def _run_pipeline(
             raise _oom_error(exc) from exc
         raise
 
-    # 8. Slow floor drift removal and clip-timeline assembly (CPU post-processing).
+    # 8. Slow floor drift removal, 2D-keypoint flight refinement,
+    #    and clip-timeline assembly (CPU post-processing).
     try:
         logits_np = logits_t[0].detach().cpu().numpy()
-        foot_contact = contact_mask_from_logits(logits_np)
+        foot_contact = (
+            foot_contact_clean
+            if foot_contact_clean is not None
+            else contact_mask_from_logits(logits_np)
+        )
         transl_30 = params_wld["transl"][0].detach().cpu().numpy().astype(np.float64)
         joints_world_corr, transl_30_corr, floor_y = remove_floor_drift(
             joints_world,
@@ -774,29 +886,59 @@ def _run_pipeline(
             sole_clearance_m=FLOOR_SOLE_CLEARANCE_M,
         )
         diagnostics["floor_height_30"] = floor_y
+        diagnostics["foot_contact_clean_30"] = foot_contact
+        keypoints_np = keypoints.detach().cpu().numpy()
 
-        if r_static_fixed is not None and t_w_cam_30 is not None:
-            # Static camera mode: exact fixed world_from_camera rotation, with the
-            # mean camera origin offset fitted over uncropped high-confidence frames.
-            delta_cam = transl_30_corr - t_w_cam_30
-            cam_pos = (delta_cam[fit_mask] if fit_mask is not None else delta_cam).mean(axis=0)
-            camera = Camera(
-                intrinsics=np.asarray(intrinsics_np, dtype=np.float64),
-                rotation=r_static_fixed,
-                position=cam_pos,
+        # Planted feet say where the camera is.
+        delta_cam = transl_30_corr - t_w_cam_30
+        clean_any = foot_contact.any(axis=1)
+        cam_path = camera_path(delta_cam, clean_any, fit_mask, GEMX_FPS, moving=moving)
+        # In free-flight spans, refine camera-space root to confident 2D keypoints
+        # and blend smoothly with the contact-locked grounded trajectory.
+        kp_off_cam = refine_cam_root_to_kp2d(
+            joints_cam,
+            keypoints_np,
+            intrinsics_np,
+            clip.width,
+            clip.height,
+        )
+        t_img_w = t_w_cam_30 + np.einsum("tij,tj->ti", r_wc, kp_off_cam) + cam_path
+        transl_30_final, flight_alpha = blend_contact_and_flight(
+            transl_30_corr,
+            t_img_w,
+            clean_any,
+            min_flight_frames=JUMP_MIN_FLIGHT_FRAMES,
+            ramp_sigma_frames=JUMP_RAMP_SIGMA_FRAMES,
+        )
+        joints_world_corr = joints_world_corr + (transl_30_final - transl_30_corr)[:, None, :]
+        transl_30_corr = transl_30_final
+        diagnostics["flight_alpha_30"] = flight_alpha
+
+        # One static camera is exported, also when the real one moved.
+        cam_pos = np.median(cam_path, axis=0)
+        camera = Camera(
+            intrinsics=np.asarray(intrinsics_np, dtype=np.float64),
+            rotation=mean_rotation(r_wc) if moving else r_wc[0],
+            position=cam_pos,
+        )
+        if moving:
+            _warn(
+                "The camera moved in this video. The exported camera does not move, "
+                "so it does not match the picture."
             )
-            aligned = np.einsum("ij,tkj->tki", r_static_fixed, joints_cam) + cam_pos[None, None, :]
-            joint_err_mm = np.linalg.norm(aligned - joints_world_corr, axis=-1) * 1000.0
-            camera_fit = {
-                "rotation_mean_deg": 0.0,
-                "rotation_max_deg": 0.0,
-                "position_mean_mm": float(np.linalg.norm(delta_cam - cam_pos, axis=-1).mean() * 1000.0),
-                "position_max_mm": float(np.linalg.norm(delta_cam - cam_pos, axis=-1).max() * 1000.0),
-                "joint_rms_mm": float(np.sqrt((joint_err_mm**2).mean())),
-                "joint_max_mm": float(joint_err_mm.max()),
-            }
-        else:
-            camera, camera_fit = derive_static_camera(joints_cam, joints_world_corr, intrinsics_np)
+        turn = np.swapaxes(r_wc, -1, -2) @ camera.rotation
+        rel_deg = np.degrees(Rotation.from_matrix(turn).magnitude())
+        pos_err = np.linalg.norm((cam_path if moving else delta_cam) - cam_pos, axis=-1) * 1000.0
+        aligned = np.einsum("tij,tkj->tki", r_wc, joints_cam) + cam_path[:, None, :]
+        joint_err_mm = np.linalg.norm(aligned - joints_world_corr, axis=-1) * 1000.0
+        camera_fit = {
+            "rotation_mean_deg": float(rel_deg.mean()),
+            "rotation_max_deg": float(rel_deg.max()),
+            "position_mean_mm": float(pos_err.mean()),
+            "position_max_mm": float(pos_err.max()),
+            "joint_rms_mm": float(np.sqrt((joint_err_mm**2).mean())),
+            "joint_max_mm": float(joint_err_mm.max()),
+        }
 
         diagnostics["camera_fit"] = camera_fit
         logger.info(
@@ -821,6 +963,24 @@ def _run_pipeline(
             rest_positions=rest_positions,
             rest_orientations=rest_orientations,
         )
+
+        # Smooth local rotations ONLY on uncertain limb frames (confident frames stay exact).
+        kp_conf_30 = keypoints_np[:, :, 2] if keypoints_np.ndim == 3 and keypoints_np.shape[2] >= 3 else None
+        warn_hidden_limbs(kp_conf_30, GEMX_FPS)
+        smoothed_rots, smoothed_count = smooth_uncertain_joint_rotations(
+            motion_30.rotations, kp_conf_30
+        )
+        diagnostics["smoothed_uncertain_rotations"] = smoothed_count
+        if smoothed_count > 0:
+            motion_30 = Motion(
+                fps=motion_30.fps,
+                joint_names=motion_30.joint_names,
+                parents=motion_30.parents,
+                rest_positions=motion_30.rest_positions,
+                rest_orientations=motion_30.rest_orientations,
+                rotations=smoothed_rots,
+                root_positions=motion_30.root_positions,
+            )
 
         sample_pos = source_sample_positions(clip.frame_count, clip.fps, gem_count, GEMX_FPS)
         motion = Motion(
@@ -847,6 +1007,14 @@ def _run_pipeline(
             tracks.boxes_xyxy, tracks.observed_primary, sample_pos
         )
         track = ActorTrack(boxes=boxes_clip, visible=vis_clip)
+        confidence = _clip_confidence(
+            keypoints_np,
+            tracks.observed_primary,
+            sample_pos,
+            getattr(tracks, "other_person_boxes", None),
+            len(motion.parents),
+            (clip.width, clip.height),
+        )
 
         diagnostics["world_origin_offset"] = origin_offset
         diagnostics["motion_30"] = motion_30_shifted
@@ -865,7 +1033,7 @@ def _run_pipeline(
             raise _oom_error(exc) from exc
         raise
 
-    return PoseResult(motion=motion, track=track, camera=camera), diagnostics
+    return PoseResult(motion=motion, track=track, camera=camera, confidence=confidence), diagnostics
 
 
 def estimate_motion(
@@ -873,10 +1041,13 @@ def estimate_motion(
     work_dir: Path,
     weights_dir: Path,
     *,
-    camera_mode: Literal["static", "background"] = "static",
+    camera_mode: Literal["auto", "static", "background"] = "auto",
     focal_px: float | None = None,
 ) -> PoseResult:
-    """Estimate 77-joint SOMA motion, actor track and static camera from ``clip``."""
+    """Estimate 77-joint SOMA motion, actor track and static camera from ``clip``.
+
+    ``"auto"`` looks at the background to decide whether the camera moved.
+    """
     result, _ = _run_pipeline(
         clip,
         work_dir,

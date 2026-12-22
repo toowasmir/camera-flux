@@ -124,3 +124,157 @@ A task that needs a change outside its own files asks for it in its report.
 - One task at a time may use the GPU, and only after the orchestrator has handed it the lock.
 - Nothing is uploaded, and libraries that report usage are switched off.
 - No local user paths or user names in tracked files.
+
+## Graphical interface
+
+`camera-flux.bat` starts `python -m camera_flux.ui`: a small web server for this PC only (Python
+standard library, no new dependency) and a window that shows `camera_flux/ui/static/`. The
+interface never runs models itself. It starts `main.py` as a child process, so the command line
+stays the one place where the pipeline lives, and Cancel can always stop it.
+
+The command line gives the interface two extras:
+
+- `--progress-json`: standard output carries one JSON object per line and nothing else.
+  `{"event": "stage", "stage": 0-4}` when a stage starts (0 = download, only if something is
+  missing), `{"event": "progress", "stage": s, "done": n, "total": n}` at most four times a second
+  (bytes for stage 0, frames for stage 4), `{"event": "warning", "text": ...}`,
+  `{"event": "error", "text": ...}`, `{"event": "done", "files": [...], "frames": n}`.
+- `--preview`: also writes `preview.mp4` and `preview.json` into the hidden folder `.preview` of
+  the output folder. `preview.mp4` has the colour picture in the left half and the mask in the
+  right half of every frame, at most 900 px high. `preview.json` is
+  `{fps, names, parents, frames, camera: {K, R, t, size}}`: main joints only, `frames[i]` is a flat
+  list of x, y, z in metres, and the camera follows `types.Camera` for a picture of `size` pixels.
+
+| Request | Meaning |
+| --- | --- |
+| `GET /api/state` | `{setup, video, trim, job}`. `setup` lists missing models: `{name, licence, url, size, optional}`. Asked twice a second while a job runs |
+| `PUT /api/video?name=` | Body is the file. Answer: `{id, name, width, height, fps, frames, duration}` |
+| `POST /api/start` | `{id, start, duration, handheld, refiner, focal_mm, accept_licences}`. Answer: the job |
+| `POST /api/cancel` | Stops the child process and everything it started |
+| `POST /api/open` | `{"what": "folder"}` or `{"what": "blender"}` or `{"what": "character"}` |
+| `PUT /api/character?name=` | Body is a character file. Puts the motion of the last finished job on it in the background (`retarget.apply_to_character`). Answer at once: the job with `character` = `{state: running/done/failed, name, file, error, warnings}`. The result `<character>_motion.fbx` is written beside the other results and listed in `files` with `character: true` |
+| `GET /api/preview.mp4`, `GET /api/preview.json` | Preview of the last finished job. The video supports `Range` |
+
+A job is `{state: running/done/failed/cancelled, stage, done, total, elapsed, seconds: [5 values or
+null], frames, files: [{name, size}], warnings: [text], error: text, blender: bool}`. `elapsed` is
+the time in the current stage, `seconds[i]` the length of finished stage i. Errors are
+`{"error": text}` with a 4xx or 5xx status.
+
+**Only this PC, only this window.** The server listens on 127.0.0.1 with a free port, checks the
+`Host` header, and needs a random key that the start page turns into an `HttpOnly`,
+`SameSite=Strict` cookie. One copy of the interface runs per folder; a second start opens the window of the
+first one. The page asks `GET /api/state` at least once a minute while it is open, and the server ends
+10 minutes after the last request if no job runs. No page from the internet can start a job, read a result or open a file.
+
+## Apply to a character
+
+`camera_flux/retarget.py` puts a finished motion on the user's own character. Blender does the
+work in the background (`blender/retarget.py`); no model and no GPU is needed, so it can run
+again at any time on an old result.
+
+```python
+def apply_to_character(motion_bvh: Path, character: Path, out: Path, blender: Path, *,
+                       bone_map: Path | None = None, with_mesh: bool = True,
+                       keep_heading: bool = False) -> RetargetReport
+    # character: .fbx, .glb, .gltf, .vrm or .blend with one armature. out: .fbx with the character's own
+    # bone names, rest pose and size, and the motion on frames 1..N of a default Blender import.
+    # Raises CameraFluxError with the bones that could not be found; never guesses silently.
+```
+
+Command: `python -m camera_flux.retarget output/clip hero.fbx [-o out.fbx] [--bones map.json] [--no-mesh] [--keep-heading]`.
+
+- **Bones** are recognised by name (Mixamo, Unreal mannequin, Unity / generic, VRM, Rigify deform bones) and
+  checked by the hierarchy and by left and right. The map can be given as JSON: `{"Hips": "pelvis", ...}`.
+- **Rotation**: the character is first brought from its own rest pose (A-pose or T-pose) to the direction of
+  our T-pose; then every mapped bone gets the same change of world rotation as ours. Twist bones and bones
+  that are not mapped keep their rest pose relative to their parent.
+- **Heading**: the whole motion is turned around the vertical axis so that the character starts at its own origin and
+  faces its own forward direction (that of its rest pose) in the first frame. `keep_heading=True` / `--keep-heading` leaves the direction of the video.
+- **Position**: only the hips move. The path is scaled by the ratio of the leg lengths, and the floor stays at height 0.
+
+## Camera movement
+
+`estimate_motion(camera_mode="auto")` is the default. It measures the movement of the background
+(the actor is masked out) and picks the static or the moving path itself; `"static"` and `"background"`
+stay as explicit choices. All modes use one and the same root, contact and flight code, so a jump keeps its
+height and the feet stay on the floor whether or not the camera moved. The exported camera is still one
+static camera; when the real camera moved, a warning says that it does not match the picture. With a moving
+camera the path over the floor comes only from the planted feet, so it can drift away from the video.
+`PoseResult.confidence` holds how well each joint was seen.
+
+## Filling hidden parts
+
+`camera_flux/fill/` lets a motion model (NVIDIA Kimodo, SOMA skeleton) make the spans in which the
+picture did not show the legs. Frames that were seen are never replaced: they are the keyframes.
+
+```python
+# camera_flux/fill/__init__.py
+@dataclass
+class Contact: joint: str; start: int; end: int; position: np.ndarray | None  # clip frames, world metres
+@dataclass
+class FillResult: motion: Motion; spans: list[tuple[int, int]]  # clip frames that were generated, end exclusive
+def fill_hidden(motion: Motion, confidence: np.ndarray | None, weights_dir: Path, *,
+                contacts: Sequence[Contact] = (), seed: int = 0, variants: int = 8) -> FillResult
+    # Same timeline, skeleton and fingers as the input. No hidden span: returns the input unchanged and loads no model.
+```
+
+- The needed part of Kimodo lives in `camera_flux/_vendor/kimodo/` (Apache-2.0, pinned commit, changes noted).
+  No text encoder, no C++ build. The empty text is a zero embedding, as in Kimodo itself.
+- Weights: `weights/kimodo/` (NVIDIA Open Model License).
+- Several variants are made and `camera_flux/quality.py` picks the best one.
+
+Where the upper body was seen, the hips, spine, head and arms stay exactly as they were read; only the legs come from the
+generated motion, reached with two-bone IK (`camera_flux/leg_ik.py`, shared with the soft landing). An arm is only changed to
+reach a contact that was given for its hand. Where the upper body was not seen either, the whole body is generated.
+
+Eight variants are made and the best-scored one is taken, unless it is more than 5 points below the input: the input in a hidden
+span is a guess too. With legs covered on purpose (11 spans in 5 clips) the mean leg error fell from 19.8 to 16.5 cm.
+
+## Quality score
+
+`camera_flux/quality.py` measures a motion without a reference: floating and sinking feet, foot slide in
+contact, limb pops, jitter. `python -m camera_flux.quality <folder or motion.bvh> [...] [--json]` prints it. It is the
+gate for changes to the motion code: a change that makes the score of the test clips worse is not merged.
+
+## Understanding the video and the request
+
+`camera_flux/understand/` asks a vision model what happens in the video and what the user wants. It is
+optional: without it every step above works, nothing is sent and no account is needed.
+
+```python
+# camera_flux/understand/__init__.py
+@dataclass
+class Plan: summary: str; contacts: list[Contact]; edits: list[Edit]; notes: list[str]
+def make_sheets(clip: Clip, track: ActorTrack) -> list[bytes]          # JPEG picture sheets with frame numbers, made on this PC
+def ask(sheets, motion: Motion, request: str, provider: Provider) -> Plan  # the only function that sends anything
+def anchor(plan: Plan, motion: Motion) -> list[Contact]                # gives every contact its place in the world
+
+# camera_flux/edit.py
+def apply_edits(motion: Motion, edits: Sequence[Edit], weights_dir: Path | None) -> Motion
+```
+
+- **Edits are a closed list**: trim, speed (whole or a span), mirror, jump height, softer landing. A wish that is not in the
+  list becomes a note for the user, never a silent guess. The answer of the model is data: it is
+  checked against a strict schema and can only choose from this list; it never becomes code, a path or a command.
+- **Providers**: `local` (an OpenAI-compatible server on this PC such as Ollama or LM Studio, loopback addresses only), `chatgpt` (the user's own
+  ChatGPT plan through "Sign in with ChatGPT"), `openai`, `gemini` and `claude` (the user's own API key).
+  Claude.ai login is not offered, because Anthropic does not allow it in other applications.
+- **Consent**: before anything leaves the PC the user sees the provider and the exact pictures, and agrees for this video.
+  Only the sheets, the request text and a few measured numbers are sent: no file name, path or sound.
+- **Secrets** are encrypted for the Windows user (DPAPI), kept outside the repository, and never shown, logged or put on a command line.
+- `mask.mp4`, `camera.json` and the preview keep the timeline of the video. An edited motion is written beside the
+  original as `motion_edited.bvh` / `motion_edited.fbx`; the original files stay.
+
+## Command line and window additions
+
+`--camera auto|still|moving` (default auto; `--handheld` stays as an alias of `moving`), `--no-fill`, `--request "text"`,
+`--ai local|chatgpt|openai|gemini|claude`, `--plan plan.json` (a plan made earlier; sends nothing). `plan.json` is written into the output folder.
+Filling and editing belong to stage 2 and 3; the stage numbers of `--progress-json` do not change.
+
+`--ai-url` gives the address of the `local` provider (this PC only); the window keeps it in `output/.local-ai`.
+`--progress-json` gains the events `consent` (random `id`, provider and pictures; answered with `yes <id>` or `no <id>` on stdin,
+so that an answer only ever counts for the pictures it belongs to), `understood`
+(summary and notes) and `filled` (seconds made by the AI). `done` gains `edited_frames` and `quality`.
+The plan is saved before `anchor` runs, because `anchor` drops contacts and adds notes.
+The window server is split into `server` (routes), `_system` (processes), `_files`, `_ai` and `_character`.
+`models.ensure_weights(..., fill=)` leaves out Kimodo with `--no-fill`.

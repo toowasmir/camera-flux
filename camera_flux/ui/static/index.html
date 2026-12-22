@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>camera-flux</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-view="empty">
+<main class="stage" id="stage">
+  <canvas id="picture" aria-hidden="true"></canvas>
+  <video id="source" playsinline muted loop hidden></video>
+  <canvas id="figure" role="img" data-t-label="figureLabel"></canvas>
+  <div class="wipe" id="wipe" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" data-t-label="wipeLabel"><span></span></div>
+  <div class="views" id="views" role="radiogroup" data-t-label="viewsLabel">
+    <button role="radio" data-mode="skeleton" data-t="viewSkeleton"></button>
+    <button role="radio" data-mode="cutout" data-t="viewCutout"></button>
+    <button role="radio" data-mode="orbit" data-t="viewOrbit"></button>
+  </div>
+  <p class="caption" id="caption"></p>
+  <p class="dropnote" data-t="dropNow"></p>
+</main>
+
+<footer class="timeline" id="timeline">
+  <button class="play" id="play" data-t-label="play"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="i-play" d="M5 3v14l12-7z"/><path class="i-pause" d="M5 3h4v14H5zM11 3h4v14h-4z"/></svg></button>
+  <div class="strip" id="strip">
+    <canvas id="thumbs" aria-hidden="true"></canvas>
+    <div class="finished" id="finished"></div>
+    <div class="cut" id="cutA"></div><div class="cut" id="cutB"></div>
+    <div class="trim" id="trimA" role="slider" tabindex="0" data-t-label="trimStart"></div>
+    <div class="trim" id="trimB" role="slider" tabindex="0" data-t-label="trimEnd"></div>
+    <div class="head" id="head"></div>
+  </div>
+  <output class="clock" id="clock"></output>
+</footer>
+
+<aside class="panel">
+  <header class="brand"><span>camera-flux</span>
+    <span class="lang"><button data-lang="en">EN</button><button data-lang="tr">TR</button></span></header>
+  <p class="error" id="notice" role="alert"></p>
+
+  <section data-for="empty">
+    <h1 data-t="emptyTitle"></h1>
+    <p data-t="emptyBody"></p>
+    <label class="primary file"><input type="file" id="file" accept="video/*,.mkv,.avi,.mov"><span data-t="choose"></span></label>
+    <p class="quiet" data-t="dropHint"></p>
+    <h2 data-t="tipsTitle"></h2>
+    <ul class="tips"><li data-t="tip1"></li><li data-t="tip2"></li><li data-t="tip3"></li></ul>
+  </section>
+
+  <section data-for="reading"><h1 data-t="readingTitle"></h1><progress id="upload" max="1"></progress></section>
+
+  <form data-for="ready" id="options">
+    <h1 class="name" data-bind="name"></h1>
+    <p class="quiet" data-bind="facts"></p>
+    <fieldset><legend data-t="cameraLegend"></legend>
+      <label><input type="radio" name="camera" value="auto" checked><span data-t="cameraAuto"></span><small data-t="cameraAutoHelp"></small></label>
+      <label><input type="radio" name="camera" value="still"><span data-t="cameraStill"></span></label>
+      <label><input type="radio" name="camera" value="moving"><span data-t="cameraMoved"></span><small data-t="cameraMovedHelp"></small></label>
+    </fieldset>
+    <fieldset><legend data-t="fillLegend"></legend>
+      <label><input type="checkbox" id="fill" checked><span data-t="fill"></span><small data-t="fillHelp"></small></label>
+    </fieldset>
+    <div class="ai" id="aiBox" hidden>
+      <h2 data-t="requestTitle"></h2>
+      <label class="field"><span data-t="aiChoose"></span><select id="ai">
+        <option value="" data-t="ai_none"></option><option value="local" data-t="ai_local"></option><option value="chatgpt">ChatGPT</option>
+        <option value="openai">OpenAI API</option><option value="gemini">Gemini API</option><option value="claude">Claude API</option></select></label>
+      <div id="aiSetup" hidden>
+        <p class="quiet" id="aiSetupHelp"></p>
+        <label class="field" id="aiKeyField"><span id="aiKeyLabel"></span><input type="password" id="aiKey" autocomplete="off" spellcheck="false"></label>
+        <button type="button" class="secondary" id="aiSave" data-t="aiSave"></button>
+        <button type="button" class="secondary" id="aiSignIn" data-t="aiSignIn"></button>
+      </div>
+      <textarea id="request" rows="3" maxlength="2000" data-t-label="requestTitle"></textarea>
+      <small data-t="aiHelp"></small>
+      <p class="quiet" id="aiAccount" hidden></p>
+      <button type="button" class="plain" id="aiForget" data-t="aiForget" hidden></button>
+    </div>
+    <fieldset><legend data-t="edgeLegend"></legend>
+      <label><input type="radio" name="refiner" value="guided" checked><span data-t="edgeStandard"></span></label>
+      <label><input type="radio" name="refiner" value="vitmatte"><span data-t="edgeFine"></span><small data-t="edgeFineHelp"></small></label>
+    </fieldset>
+    <label class="field"><span data-t="lens"></span><span class="unit"><input type="number" id="focal" min="8" max="800" step="0.1" inputmode="decimal"> mm</span><small data-t="lensHelp"></small></label>
+    <div class="licences" id="licences" hidden>
+      <h2 data-bind="setupTitle"></h2><p data-t="setupBody"></p><ul id="licenceList"></ul>
+      <label><input type="checkbox" id="accept"><span data-t="accept"></span></label>
+    </div>
+    <div class="go"><button class="primary" id="start" data-t="start"></button><p class="quiet" data-bind="estimate"></p>
+    <button type="button" class="plain" data-do="reset" data-t="other"></button></div>
+  </form>
+
+  <section data-for="running">
+    <h1 class="name" data-bind="name"></h1>
+    <p class="quiet" data-bind="eta" aria-live="polite"></p>
+    <ol class="steps" id="steps"></ol>
+    <button class="plain" id="cancel" data-t="cancel"></button>
+  </section>
+
+  <section data-for="consent">
+    <h1 data-t="consentTitle"></h1>
+    <p data-bind="consentText"></p>
+    <p class="quiet" data-bind="consentRequest"></p>
+    <ul class="sheets" id="sheets"></ul>
+    <button class="primary" id="send" data-t="send"></button>
+    <button class="secondary" id="noAi" data-t="noAi"></button>
+    <button class="plain" id="cancelConsent" data-t="cancel"></button>
+  </section>
+
+  <section data-for="done">
+    <h1 data-t="doneTitle"></h1>
+    <p class="quiet" data-bind="doneFacts"></p>
+    <button class="primary" id="openBlender" data-t="openBlender"></button>
+    <button class="secondary" id="openFolder" data-t="openFolder"></button>
+    <div class="character" id="character">
+      <label class="secondary file"><input type="file" id="characterFile" accept=".fbx,.glb,.gltf,.vrm,.blend"><span data-t="character"></span></label>
+      <p class="quiet" id="characterText" aria-live="polite"></p>
+      <progress id="characterBusy" hidden></progress>
+      <button class="plain" id="cancelCharacter" data-t="cancel" hidden></button>
+      <button class="plain" id="openCharacter" hidden></button>
+    </div>
+    <div class="understood" id="understood" hidden><h2 data-t="understoodTitle"></h2><p id="summary"></p><ul id="notes"></ul></div>
+    <p class="understood" id="filled" hidden></p>
+    <p class="understood" id="quality" hidden></p>
+    <ul class="files" id="files"></ul>
+    <ul class="warnings" id="warnings"></ul>
+    <button class="plain" data-do="reset" data-t="other"></button>
+  </section>
+
+  <section data-for="failed">
+    <h1 data-bind="failTitle"></h1>
+    <p class="error" data-bind="error"></p>
+    <button class="primary" data-do="back" data-t="back"></button>
+    <button class="plain" data-do="reset" data-t="other"></button>
+  </section>
+</aside>
+<script type="module" src="app.js"></script>
+</body>
+</html>
