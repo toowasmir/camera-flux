@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
+import dataclasses
 import errno
 import importlib.util
 import io
@@ -39,6 +41,7 @@ OUTPUT_FILENAMES = (
     "motion_edited.bvh",
     "motion_edited.fbx",
 )
+PROJECT_DIRNAME = ".project"
 AI_PROVIDERS = ("local", "chatgpt", "openai", "gemini", "claude")
 SHEETS_DIRNAME = "ai_sheets"
 _CAMERA_MODES = {"auto": "auto", "still": "static", "moving": "background"}
@@ -155,13 +158,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="main.py",
         description="Turn one ordinary video into skeleton animation (BVH/FBX), camera JSON, and an actor matte.",
     )
-    parser.add_argument("video", type=Path, help="Input video file.")
+    parser.add_argument("video", type=Path, nargs="+", help="Input video file, or several of them.")
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
         default=None,
-        help="Output folder (default: output/<video name>).",
+        help="Output folder (default: output/<video name>). With several videos: the folder above theirs.",
     )
     parser.add_argument(
         "--start",
@@ -187,6 +190,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_const",
         const="moving",
         help="Same as --camera moving.",
+    )
+    parser.add_argument(
+        "--no-refine",
+        action="store_true",
+        help="Do not correct the motion against what the picture showed.",
     )
     parser.add_argument(
         "--no-fill",
@@ -426,11 +434,14 @@ class _JsonEmitter:
     """Thread-safe JSON-lines emitter writing strictly to the original stdout."""
 
     def __init__(self, stream: TextIO) -> None:
+        self.video: int | None = None  # number of the video from 1, when there are several
         self._stream = stream
         self._lock = threading.Lock()
         self._last_progress: dict[int, float] = {}
 
     def emit(self, event: dict[str, object]) -> None:
+        if self.video is not None:
+            event = {**event, "video": self.video}
         line = json.dumps(event, ensure_ascii=True) + "\n"
         with self._lock:
             self._stream.write(line)
@@ -461,12 +472,14 @@ class _JsonEmitter:
         *,
         edited_frames: int | None = None,
         quality: float | None = None,
+        likeness: dict[str, float] | None = None,
     ) -> None:
         event: dict[str, object] = {"event": "done", "files": [p.name for p in files], "frames": int(frames)}
         if edited_frames is not None:
             event["edited_frames"] = int(edited_frames)
         if quality is not None:
             event["quality"] = quality
+        event["likeness"] = likeness
         self.emit(event)
 
 
@@ -777,19 +790,407 @@ def _ask_ai(args: argparse.Namespace, provider, clip, pose_result, output_dir: P
         return None
 
 
-def _run_pipeline(
-    args: argparse.Namespace,
-    state: dict[str, object],
-    emitter: _JsonEmitter | None = None,
-) -> tuple[list[Path], str | None, int]:
-    from camera_flux.types import CameraFluxError
-
+def _warner(emitter: _JsonEmitter | None):
     def warn(text: str, *, to_stderr: bool = False) -> None:
         if emitter is not None:
             emitter.warning(text)
         stream = sys.stderr if (emitter is not None or to_stderr) else sys.stdout
         _safe_write(f"Warning: {text}", stream=stream)
 
+    return warn
+
+
+def _prepare_models(args: argparse.Namespace, output_dir: Path, video_info, emitter: _JsonEmitter | None):
+    """Find Blender, fetch what is missing and check the disk. Returns Blender's path or None."""
+    import camera_flux.export as export
+    import camera_flux.models as models
+
+    blender = export.find_blender(args.blender)
+    if blender is None:
+        msg = (
+            "Blender 4.5 or newer was not found. Skipping FBX export "
+            f"(get Blender at {BLENDER_DOWNLOAD_URL})."
+        )
+        if emitter is not None:
+            emitter.warning(msg)
+        else:
+            _safe_write(msg)
+
+    ensure_kwargs: dict[str, object] = {
+        "vitmatte": args.refiner == "vitmatte",
+        "assume_yes": args.yes,
+        "fill": not args.no_fill,
+    }
+    if emitter is not None:
+        ensure_kwargs["on_stage_start"] = lambda: emitter.stage(0)
+        ensure_kwargs["on_progress"] = lambda d, t: emitter.progress(0, d, t, force=(d == t))
+    models.ensure_weights(_DEFAULT_WEIGHTS_DIR, **ensure_kwargs)  # type: ignore[arg-type]
+
+    _check_work_disk_space(output_dir, video_info, start=args.start, duration=args.duration)
+    return blender
+
+
+def _prepare_clip(args: argparse.Namespace, source: Path, work_dir: Path, emitter: _JsonEmitter | None):
+    import camera_flux.video as video
+
+    t0 = time.monotonic()
+    if emitter is not None:
+        emitter.stage(1)
+    _safe_write("[1/4] Preparing video...")
+    clip = video.prepare_video(source, work_dir, start=args.start, duration=args.duration)
+    _safe_write(
+        f"      Done ({_format_elapsed(time.monotonic() - t0)}): "
+        f"{clip.width}x{clip.height}, {clip.frame_count} frames @ {clip.fps:.3g} fps"
+    )
+    return clip
+
+
+def _refine(args: argparse.Namespace, pose_result, warn):
+    """``pose_result`` with its motion corrected against what the picture showed."""
+    evidence = getattr(pose_result, "evidence", None)
+    if args.no_refine or evidence is None:
+        return pose_result
+    try:
+        from camera_flux import refine
+    except ImportError as exc:
+        if importlib.util.find_spec("camera_flux.refine") is not None:
+            warn(f"The motion could not be checked against the video ({_log_failure(exc)}). Keeping it as it was read.")
+        return pose_result  # not part of this copy
+    try:
+        result = refine.refine(pose_result.motion, evidence, pose_result.camera.intrinsics)
+        refined = copy.copy(pose_result)
+        refined.motion = result.motion
+    except Exception as exc:
+        warn(f"The motion could not be checked against the video ({_log_failure(exc)}). Keeping it as it was read.")
+        return pose_result
+    return refined
+
+
+def _make_plan(args: argparse.Namespace, provider, plan_data, clip, pose_result, output_dir: Path, emitter, warn):
+    """The plan of the AI or of --plan, with its form as saved. ``(None, None)`` without one."""
+    plan, saved_plan = None, None
+    motion = pose_result.motion
+    if provider is not None:
+        plan = _ask_ai(args, provider, clip, pose_result, output_dir, emitter, warn)
+    if plan is not None or plan_data is not None:
+        try:
+            from camera_flux import understand
+
+            if plan is None:
+                plan = understand.plan_from_dict(plan_data, len(motion.rotations))
+            saved_plan = understand.plan_to_dict(plan)  # before anchoring adds its own notes
+            understand.anchor(plan, motion)  # also replaces plan.contacts
+        except Exception as exc:
+            warn(f"The plan could not be used ({_log_failure(exc)}). Continuing without it.")
+            plan = None
+    if plan is not None:
+        if emitter is not None:
+            emitter.emit(
+                {"event": "understood", "summary": str(plan.summary), "notes": [str(n) for n in plan.notes]}
+            )
+        _safe_write(f"      The AI understood: {plan.summary}")
+        for note in plan.notes:
+            _safe_write(f"      Note: {note}")
+    return plan, saved_plan
+
+
+def _make_layers(args: argparse.Namespace, clip, pose_result, plan, warn) -> list:
+    if args.no_fill:
+        return []
+    try:
+        from camera_flux import fill
+
+        return fill.make_versions(
+            pose_result.motion,
+            pose_result.confidence,
+            _DEFAULT_WEIGHTS_DIR,
+            contacts=plan.contacts if plan is not None else (),
+        )
+    except Exception as exc:
+        warn(f"Hidden parts could not be filled in ({_log_failure(exc)}). Keeping the motion as it was read.")
+        return []
+
+
+def _with_layers(motion, layers):
+    """The motion with the chosen version of every layer, for when there is no project."""
+    rotations, root = motion.rotations.copy(), motion.root_positions.copy()
+    for layer in layers:
+        version = layer.versions[layer.chosen]
+        rotations[layer.start : layer.end] = version.rotations
+        root[layer.start : layer.end] = version.root_positions
+    return dataclasses.replace(motion, rotations=rotations, root_positions=root)
+
+
+def _new_project(args: argparse.Namespace, output_dir: Path, clip, pose_result, layers, plan, warn):
+    """Save the project before anything else is written. Returns ``(project or None, motion)``."""
+    old = output_dir / PROJECT_DIRNAME
+    if old.exists():  # an earlier run's must not stay
+        shutil.rmtree(old, ignore_errors=True)
+    motion = None
+    try:
+        from camera_flux.project import create
+
+        said = {} if plan is None else {"contacts": plan.contacts, "summary": plan.summary, "notes": plan.notes}
+        project = create(
+            output_dir, clip, pose_result, layers=layers, start=args.start,
+            **{"contacts": (), "summary": "", "notes": (), **said},
+        )
+        motion = project.motion()
+        project.save()
+    except Exception as exc:
+        warn(f"The project could not be saved, so this result cannot be changed later ({_log_failure(exc)}).")
+        shutil.rmtree(old, ignore_errors=True)
+        project = None
+    return project, motion if motion is not None else _with_layers(pose_result.motion, layers)
+
+
+def _report_filled(layers, fps: float, emitter: _JsonEmitter | None) -> None:
+    spans = [
+        [round(layer.start / fps, 2), round(layer.end / fps, 2)]
+        for layer in layers
+        if layer.versions[layer.chosen].kind == "ai"
+    ]
+    if not spans:
+        return
+    if emitter is not None:
+        emitter.emit({"event": "filled", "spans": spans})
+    times = ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in spans)
+    _safe_write(f"      The legs were hidden and made by the AI at: {times}")
+
+
+def _estimate(args: argparse.Namespace, provider, plan_data, clip, work_dir: Path, output_dir: Path, emitter, warn):
+    """Stage 2: read the motion, check it against the video, fill hidden parts, save the project."""
+    import camera_flux.pose as pose
+
+    focal_px = (
+        focal_mm_to_px(args.focal_mm, clip.width, clip.height) if args.focal_mm is not None else None
+    )
+    camera_mode = _CAMERA_MODES[args.camera]
+    t0 = time.monotonic()
+    if emitter is not None:
+        emitter.stage(2)
+    _safe_write(f"[2/4] Estimating motion ({camera_mode} camera)...")
+    with _quiet_pose_noise():
+        pose_result = pose.estimate_motion(
+            clip, work_dir, _DEFAULT_WEIGHTS_DIR, camera_mode=camera_mode, focal_px=focal_px
+        )
+    pose_result = _refine(args, pose_result, warn)
+    plan, saved_plan = _make_plan(args, provider, plan_data, clip, pose_result, output_dir, emitter, warn)
+    layers = _make_layers(args, clip, pose_result, plan, warn)
+    project, motion = _new_project(args, output_dir, clip, pose_result, layers, plan, warn)
+    _report_filled(layers, clip.fps, emitter)
+    _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
+    return pose_result, motion, plan, saved_plan, project
+
+
+def _write_edited(args, motion, camera, plan, project, output_dir, blender, written, state, warn):
+    try:
+        from camera_flux import edit
+
+        edited = edit.apply_edits(motion, plan.edits, None if args.no_fill else _DEFAULT_WEIGHTS_DIR)
+        import camera_flux.export as export
+
+        edited_bvh = output_dir / "motion_edited.bvh"
+        export.write_bvh(edited, edited_bvh)
+        written.append(edited_bvh)
+        state["edited_frames"] = len(edited.rotations)
+        if blender is not None:
+            edited_fbx = output_dir / "motion_edited.fbx"
+            export.write_fbx(edited, camera, edited_fbx, blender)
+            written.append(edited_fbx)
+    except Exception as exc:
+        warn(f"Your changes could not be applied ({_log_failure(exc)}). The unchanged motion files are complete.")
+        return None
+    if project is not None:
+        try:
+            project.edits = list(plan.edits)
+            project.save()
+        except Exception as exc:
+            warn(f"Your changes could not be saved in the project ({_log_failure(exc)}).")
+    return edited
+
+
+def _write_preview_motion(motion, camera, clip, path: Path, warn) -> None:
+    try:
+        import camera_flux.preview as preview
+
+        preview.write_preview_json(motion, camera, clip, path)
+    except Exception as exc:
+        warn(f"Preview motion could not be written: {exc}")
+
+
+def _write_animation(
+    args, clip, pose_result, motion, plan, saved_plan, project, output_dir, blender, written, state, emitter, warn
+) -> str | None:
+    """Stage 3. Written before the matte starts so a matte failure cannot lose them.
+
+    Returns why the FBX could not be written, or None.
+    """
+    import camera_flux.export as export
+    from camera_flux.types import CameraFluxError
+
+    fbx_error: str | None = None
+    preview_dir = output_dir / ".preview"
+    t0 = time.monotonic()
+    if emitter is not None:
+        emitter.stage(3)
+    _safe_write("[3/4] Writing animation files...")
+    bvh_path = output_dir / "motion.bvh"
+    export.write_bvh(motion, bvh_path)
+    written.append(bvh_path)
+
+    cam_path = output_dir / "camera.json"
+    export.write_camera_json(pose_result.camera, clip, cam_path)
+    written.append(cam_path)
+
+    if blender is not None:
+        fbx_path = output_dir / "motion.fbx"
+        try:
+            export.write_fbx(motion, pose_result.camera, fbx_path, blender)
+        except CameraFluxError as exc:
+            fbx_error = str(exc)
+            warn(f"FBX export failed ({fbx_error}). Continuing with actor matte.", to_stderr=True)
+        else:
+            written.append(fbx_path)
+
+    if plan is not None:
+        plan_path = output_dir / "plan.json"
+        try:
+            plan_path.write_text(json.dumps(saved_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            written.append(plan_path)
+        except Exception as exc:
+            warn(f"plan.json could not be written ({_log_failure(exc)}).")
+
+    edited = None
+    if plan is not None and plan.edits:
+        edited = _write_edited(
+            args, motion, pose_result.camera, plan, project, output_dir, blender, written, state, warn
+        )
+
+    if args.preview:
+        _write_preview_motion(motion, pose_result.camera, clip, preview_dir / "preview.json", warn)
+        (preview_dir / "edited.json").unlink(missing_ok=True)
+        if edited is not None:
+            _write_preview_motion(edited, pose_result.camera, clip, preview_dir / "edited.json", warn)
+    _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
+    return fbx_error
+
+
+def _write_matte(args, clip, track, output_dir: Path, written, emitter, warn) -> None:
+    """Stage 4: the actor matte, and the preview video beside it."""
+    import camera_flux.matte as matte
+    import camera_flux.video as video
+
+    preview_dir = output_dir / ".preview"
+    t0 = time.monotonic()
+    if emitter is not None:
+        emitter.stage(4)
+    _safe_write(f"[4/4] Extracting actor matte ({args.refiner} refiner)...")
+    mask_path = output_dir / "mask.mp4"
+    total_frames = clip.frame_count
+    is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) and emitter is None
+    last_update = 0.0
+    last_bucket = 0
+    last_len = 0
+    done = 0
+
+    preview_writer = None
+    if args.preview:
+        try:
+            import camera_flux.preview as preview
+
+            pw = preview.PreviewVideoWriter(preview_dir / "preview.mp4", clip)
+            pw.__enter__()
+            preview_writer = pw
+        except Exception as exc:
+            warn(f"Preview video could not be started: {exc}")
+            preview_writer = None
+
+    try:
+        with (
+            contextlib.closing(
+                matte.extract_matte(clip, track, _DEFAULT_WEIGHTS_DIR, refiner=args.refiner)
+            ) as frames,
+            video.MaskWriter(mask_path, clip) as writer,
+        ):
+            for alpha in frames:
+                writer.write(alpha)
+                if preview_writer is not None:
+                    try:
+                        preview_writer.write(alpha)
+                    except Exception as exc:
+                        warn(f"Preview video stopped: {exc}")
+                        try:
+                            preview_writer.__exit__(type(exc), exc, exc.__traceback__)
+                        except Exception:
+                            pass
+                        preview_writer = None
+                done += 1
+                if emitter is not None:
+                    emitter.progress(4, done, total_frames, force=(done == total_frames))
+                    continue
+                now = time.monotonic()
+                elapsed = now - t0
+                if is_tty:
+                    if done == total_frames or now - last_update >= 1.0:
+                        msg = _format_matte_progress(done, total_frames, elapsed)
+                        padded = msg.ljust(last_len)
+                        last_len = len(msg)
+                        _safe_write(padded, end="\n" if done == total_frames else "\r")
+                        last_update = now
+                else:
+                    bucket = (done * 10) // max(1, total_frames)
+                    if bucket > last_bucket or done == total_frames:
+                        _safe_write(_format_matte_progress(done, total_frames, elapsed))
+                        last_bucket = bucket
+    finally:
+        if preview_writer is not None:
+            try:
+                preview_writer.__exit__(None, None, None)
+            except Exception as exc:
+                warn(f"Preview video could not be finalized: {exc}")
+    written.append(mask_path)
+    _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
+
+
+def _report_scores(motion, pose_result, state: dict[str, object], warn) -> None:
+    try:
+        from camera_flux import quality
+
+        state["quality"] = round(float(quality.measure(motion).total), 1)
+    except Exception as exc:
+        warn(f"The motion could not be scored: {_log_failure(exc)}")
+    else:
+        _safe_write(
+            f"\nMotion quality: {state['quality']} of 100 (how steady the feet are and how smooth "
+            "the movement is, not how close it is to the video)."
+        )
+    evidence = getattr(pose_result, "evidence", None)
+    if evidence is None:
+        return
+    try:
+        from camera_flux import likeness
+
+        result = likeness.measure(motion, evidence, pose_result.camera.intrinsics)
+        total, coverage = round(float(result.total), 1), round(float(result.coverage), 3)
+        if not (math.isfinite(total) and math.isfinite(coverage)):
+            return  # nothing was seen
+    except Exception as exc:
+        warn(f"The motion could not be compared with the video: {_log_failure(exc)}")
+        return
+    state["likeness"] = {"total": total, "coverage": coverage}
+    _safe_write(
+        f"Likeness to the video: {total} of 100 (how closely the skeleton follows what the picture showed; "
+        f"{coverage:.0%} of its joints could be seen, and one camera cannot see depth)."
+    )
+
+
+def _run_pipeline(
+    args: argparse.Namespace,
+    state: dict[str, object],
+    emitter: _JsonEmitter | None = None,
+) -> tuple[list[Path], str | None, int]:
+    warn = _warner(emitter)
     _configure_offline_env()
     total_start = time.monotonic()
 
@@ -808,271 +1209,30 @@ def _run_pipeline(
 
     video_info = _probe_video(source)
     _check_gpu()
+    blender = _prepare_models(args, output_dir, video_info, emitter)
 
-    import camera_flux.export as export
-    import camera_flux.matte as matte
-    import camera_flux.models as models
-    import camera_flux.pose as pose
-    import camera_flux.video as video
-
-    blender = export.find_blender(args.blender)
-    if blender is None:
-        msg = (
-            "Blender 4.5 or newer was not found. Skipping FBX export "
-            f"(get Blender at {BLENDER_DOWNLOAD_URL})."
-        )
-        if emitter is not None:
-            emitter.warning(msg)
-        else:
-            _safe_write(msg)
-
-    weights_dir = _DEFAULT_WEIGHTS_DIR
-    ensure_kwargs: dict[str, object] = {
-        "vitmatte": args.refiner == "vitmatte",
-        "assume_yes": args.yes,
-        "fill": not args.no_fill,
-    }
-    if emitter is not None:
-        ensure_kwargs["on_stage_start"] = lambda: emitter.stage(0)
-        ensure_kwargs["on_progress"] = lambda d, t: emitter.progress(0, d, t, force=(d == t))
-    models.ensure_weights(weights_dir, **ensure_kwargs)  # type: ignore[arg-type]
-
-    _check_work_disk_space(output_dir, video_info, start=args.start, duration=args.duration)
-
-    camera_mode = _CAMERA_MODES[args.camera]
     written: list[Path] = []
     state["written"] = written
-    fbx_error: str | None = None
-    frame_count = 0
-    preview_dir = output_dir / ".preview"
     work_dir = Path(tempfile.mkdtemp(prefix=".work-", dir=output_dir))
-
     try:
-        t0 = time.monotonic()
-        if emitter is not None:
-            emitter.stage(1)
-        _safe_write("[1/4] Preparing video...")
-        clip = video.prepare_video(source, work_dir, start=args.start, duration=args.duration)
-        frame_count = clip.frame_count
-        _safe_write(
-            f"      Done ({_format_elapsed(time.monotonic() - t0)}): "
-            f"{clip.width}x{clip.height}, {clip.frame_count} frames @ {clip.fps:.3g} fps"
+        clip = _prepare_clip(args, source, work_dir, emitter)
+        pose_result, motion, plan, saved_plan, project = _estimate(
+            args, provider, plan_data, clip, work_dir, output_dir, emitter, warn
         )
-
-        focal_px = (
-            focal_mm_to_px(args.focal_mm, clip.width, clip.height)
-            if args.focal_mm is not None
-            else None
+        fbx_error = _write_animation(
+            args, clip, pose_result, motion, plan, saved_plan, project, output_dir, blender, written,
+            state, emitter, warn,
         )
-
-        t0 = time.monotonic()
-        if emitter is not None:
-            emitter.stage(2)
-        _safe_write(f"[2/4] Estimating motion ({camera_mode} camera)...")
-        with _quiet_pose_noise():
-            pose_result = pose.estimate_motion(
-                clip,
-                work_dir,
-                weights_dir,
-                camera_mode=camera_mode,
-                focal_px=focal_px,
-            )
-        motion = pose_result.motion
-
-        plan, saved_plan = None, None
-        if provider is not None:
-            plan = _ask_ai(args, provider, clip, pose_result, output_dir, emitter, warn)
-        if plan is not None or plan_data is not None:
-            try:
-                from camera_flux import understand
-
-                if plan is None:
-                    plan = understand.plan_from_dict(plan_data, len(motion.rotations))
-                saved_plan = understand.plan_to_dict(plan)  # before anchoring adds its own notes
-                understand.anchor(plan, motion)  # also replaces plan.contacts
-            except Exception as exc:
-                warn(f"The plan could not be used ({_log_failure(exc)}). Continuing without it.")
-                plan = None
-        if plan is not None:
-            if emitter is not None:
-                emitter.emit(
-                    {"event": "understood", "summary": str(plan.summary), "notes": [str(n) for n in plan.notes]}
-                )
-            _safe_write(f"      The AI understood: {plan.summary}")
-            for note in plan.notes:
-                _safe_write(f"      Note: {note}")
-
-        if not args.no_fill:
-            try:
-                from camera_flux import fill
-
-                filled = fill.fill_hidden(
-                    motion,
-                    pose_result.confidence,
-                    weights_dir,
-                    contacts=plan.contacts if plan is not None else (),
-                )
-                spans = [[round(a / clip.fps, 2), round(b / clip.fps, 2)] for a, b in filled.spans]
-                motion = filled.motion
-            except Exception as exc:
-                warn(f"Hidden parts could not be filled in ({_log_failure(exc)}). Keeping the motion as it was read.")
-            else:
-                if spans:
-                    if emitter is not None:
-                        emitter.emit({"event": "filled", "spans": spans})
-                    times = ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in spans)
-                    _safe_write(f"      The legs were hidden and made by the AI at: {times}")
-        _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
-
-        # Write animation files before matte starts so a matte failure cannot lose them.
-        t0 = time.monotonic()
-        if emitter is not None:
-            emitter.stage(3)
-        _safe_write("[3/4] Writing animation files...")
-        bvh_path = output_dir / "motion.bvh"
-        export.write_bvh(motion, bvh_path)
-        written.append(bvh_path)
-
-        cam_path = output_dir / "camera.json"
-        export.write_camera_json(pose_result.camera, clip, cam_path)
-        written.append(cam_path)
-
-        if blender is not None:
-            fbx_path = output_dir / "motion.fbx"
-            try:
-                export.write_fbx(motion, pose_result.camera, fbx_path, blender)
-            except CameraFluxError as exc:
-                fbx_error = str(exc)
-                warn(
-                    f"FBX export failed ({fbx_error}). Continuing with actor matte.",
-                    to_stderr=True,
-                )
-            else:
-                written.append(fbx_path)
-
-        if plan is not None:
-            plan_path = output_dir / "plan.json"
-            try:
-                plan_path.write_text(json.dumps(saved_plan, ensure_ascii=False, indent=2), encoding="utf-8")
-                written.append(plan_path)
-            except Exception as exc:
-                warn(f"plan.json could not be written ({_log_failure(exc)}).")
-
-        if plan is not None and plan.edits:
-            try:
-                from camera_flux import edit
-
-                edited = edit.apply_edits(motion, plan.edits, None if args.no_fill else weights_dir)
-                edited_bvh = output_dir / "motion_edited.bvh"
-                export.write_bvh(edited, edited_bvh)
-                written.append(edited_bvh)
-                state["edited_frames"] = len(edited.rotations)
-                if blender is not None:
-                    edited_fbx = output_dir / "motion_edited.fbx"
-                    export.write_fbx(edited, pose_result.camera, edited_fbx, blender)
-                    written.append(edited_fbx)
-            except Exception as exc:
-                warn(f"Your changes could not be applied ({_log_failure(exc)}). The unchanged motion files are complete.")
-
-        if args.preview:
-            try:
-                import camera_flux.preview as preview
-
-                preview.write_preview_json(
-                    motion, pose_result.camera, clip, preview_dir / "preview.json"
-                )
-            except Exception as exc:
-                warn(f"Preview motion could not be written: {exc}")
-        _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
-
-        t0 = time.monotonic()
-        if emitter is not None:
-            emitter.stage(4)
-        _safe_write(f"[4/4] Extracting actor matte ({args.refiner} refiner)...")
-        mask_path = output_dir / "mask.mp4"
-        total_frames = clip.frame_count
-        is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) and emitter is None
-        last_update = 0.0
-        last_bucket = 0
-        last_len = 0
-        done = 0
-
-        preview_writer = None
-        if args.preview:
-            try:
-                import camera_flux.preview as preview
-
-                pw = preview.PreviewVideoWriter(preview_dir / "preview.mp4", clip)
-                pw.__enter__()
-                preview_writer = pw
-            except Exception as exc:
-                warn(f"Preview video could not be started: {exc}")
-                preview_writer = None
-
-        try:
-            with (
-                contextlib.closing(
-                    matte.extract_matte(clip, pose_result.track, weights_dir, refiner=args.refiner)
-                ) as frames,
-                video.MaskWriter(mask_path, clip) as writer,
-            ):
-                for alpha in frames:
-                    writer.write(alpha)
-                    if preview_writer is not None:
-                        try:
-                            preview_writer.write(alpha)
-                        except Exception as exc:
-                            warn(f"Preview video stopped: {exc}")
-                            try:
-                                preview_writer.__exit__(type(exc), exc, exc.__traceback__)
-                            except Exception:
-                                pass
-                            preview_writer = None
-                    done += 1
-                    if emitter is not None:
-                        emitter.progress(4, done, total_frames, force=(done == total_frames))
-                        continue
-                    now = time.monotonic()
-                    elapsed = now - t0
-                    if is_tty:
-                        if done == total_frames or now - last_update >= 1.0:
-                            msg = _format_matte_progress(done, total_frames, elapsed)
-                            padded = msg.ljust(last_len)
-                            last_len = len(msg)
-                            _safe_write(padded, end="\n" if done == total_frames else "\r")
-                            last_update = now
-                    else:
-                        bucket = (done * 10) // max(1, total_frames)
-                        if bucket > last_bucket or done == total_frames:
-                            _safe_write(_format_matte_progress(done, total_frames, elapsed))
-                            last_bucket = bucket
-        finally:
-            if preview_writer is not None:
-                try:
-                    preview_writer.__exit__(None, None, None)
-                except Exception as exc:
-                    warn(f"Preview video could not be finalized: {exc}")
-        written.append(mask_path)
-        _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
+        _write_matte(args, clip, pose_result.track, output_dir, written, emitter, warn)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    try:
-        from camera_flux import quality
-
-        state["quality"] = round(float(quality.measure(motion).total), 1)
-    except Exception as exc:
-        warn(f"The motion could not be scored: {_log_failure(exc)}")
-    else:
-        _safe_write(
-            f"\nMotion quality: {state['quality']} of 100 (how steady the feet are and how smooth "
-            "the movement is, not how close it is to the video)."
-        )
+    _report_scores(motion, pose_result, state, warn)
 
     _safe_write(f"\nFinished in {_format_elapsed(time.monotonic() - total_start)}. Files written:")
     for path in written:
         _safe_write(f"  - {path}")
-    return written, fbx_error, frame_count
+    return written, fbx_error, clip.frame_count
 
 
 def _main_with_emitter(args: argparse.Namespace, emitter: _JsonEmitter | None) -> int:
@@ -1134,8 +1294,53 @@ def _main_with_emitter(args: argparse.Namespace, emitter: _JsonEmitter | None) -
 
     _report_stale_outputs(state["output_dir"], written, emitter)
     if emitter is not None:
-        emitter.done(written, frame_count, edited_frames=state.get("edited_frames"), quality=state.get("quality"))  # type: ignore[arg-type]
+        emitter.done(
+            written,
+            frame_count,
+            edited_frames=state.get("edited_frames"),  # type: ignore[arg-type]
+            quality=state.get("quality"),  # type: ignore[arg-type]
+            likeness=state.get("likeness"),  # type: ignore[arg-type]
+        )
     return 0
+
+
+def _video_folders(videos: Sequence[Path], parent: Path) -> list[Path]:
+    """One folder per video below ``parent``; videos of the same name do not share one."""
+    folders: list[Path] = []
+    taken: set[str] = set()
+    for video in videos:
+        name, number = video.stem, 2
+        while name.lower() in taken:
+            name, number = f"{video.stem} ({number})", number + 1
+        taken.add(name.lower())
+        folders.append(parent / name)
+    return folders
+
+
+def _main_many(args: argparse.Namespace, emitter: _JsonEmitter | None) -> int:
+    """The videos one after the other. One failure does not stop the rest; Cancel does."""
+    if len(args.video) == 1:
+        args.video = args.video[0]
+        return _main_with_emitter(args, emitter)
+    if args.ai is not None:
+        text = "--ai works with one video only. Run that video on its own."
+        if emitter is not None:
+            emitter.error(text)
+        _safe_write(f"Error: {text}", stream=sys.stderr)
+        return 1
+    result = 0
+    folders = _video_folders(args.video, args.output if args.output is not None else Path("output"))
+    for number, (video, folder) in enumerate(zip(args.video, folders), 1):
+        if emitter is not None:
+            emitter.video = number
+        _safe_write(f"\nVideo {number} of {len(folders)}: {video.name}")
+        one = argparse.Namespace(**{**vars(args), "video": video, "output": folder})
+        with warnings.catch_warnings():  # a warning of the video before is shown again
+            code = _main_with_emitter(one, emitter)
+        if code == 130:
+            return code
+        result = max(result, code)
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1146,5 +1351,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.progress_json:
         with _redirect_stdout_to_stderr() as emitter:
-            return _main_with_emitter(args, emitter)
-    return _main_with_emitter(args, None)
+            return _main_many(args, emitter)
+    return _main_many(args, None)

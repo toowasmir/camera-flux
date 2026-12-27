@@ -99,3 +99,90 @@ server["api/ai"] = () => [200, { providers: { chatgpt: ++asked > 3 }, signing_in
 await import("./app.js"); await wait();
 assert.equal(asked, 4);
 """)
+
+
+_PROJECT = """
+const layers = [{ start: 0, end: 38, chosen: 1, versions: [{ kind: "read", score: 60 }, { kind: "ai", score: 80 }] }];
+const project = (edits) => ({ fps: 25, frames: 75, layers, edits, likeness: null, quality: 70 });
+import { Studio } from "./studio.js";
+let sent = null;
+const ui = { $, t: (key) => key, number: String, clock: String, seek() {}, redraw() {}, edit() {}, run: async (call) => { await call(); return true; },
+  api: { choose: async (...a) => { sent = ["choose", ...a]; }, redo: async (...a) => { sent = ["redo", ...a]; }, edits: async (e) => { sent = e; } } };
+const studio = new Studio(ui);
+"""
+
+
+def test_edits_survive_the_edit_panel_unchanged(tmp_path: Path) -> None:
+    _run(tmp_path, _PROJECT + """
+const edits = [{ type: "speed", factor: 2, start: 10, end: 20 }, { type: "speed", factor: 0.5, start: 40, end: 50 }, { type: "jump_height", factor: 1.2 },
+  { type: "soft_landing", amount: 0.5 }, { type: "mirror" }, { type: "trim", start: 5, end: 60 }];
+studio.load(project(edits));
+const sorted = (list) => list.map((e) => JSON.stringify(e, Object.keys(e).sort())).sort();
+assert.deepEqual(sorted(studio.edits()), sorted(edits));
+studio.load(project([])); assert.deepEqual(studio.edits(), []);
+""")
+
+
+def test_a_part_is_chosen_in_frames_and_keeps_a_shortest_length(tmp_path: Path) -> None:
+    _run(tmp_path, _PROJECT + """
+studio.load(project([])); assert.equal(studio.part, null);
+studio.movePart(0, 0.5); assert.deepEqual(studio.part, [38, 75]); assert.equal(studio.layer, -1);
+studio.movePart(1, 0); assert.deepEqual(studio.part, [38, 46]);
+studio.movePart(0, 0.4); assert.equal(studio.layer, 0);
+studio.choosePart([0, 75]); assert.equal(studio.part, null);
+""")
+
+
+def test_waiting_and_failed_videos_are_still_shown_after_a_reload(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const video = { id: "v", name: "a.mp4", width: 2, height: 2, fps: 25, frames: 25, duration: 1 };
+server["api/ai"] = () => [200, { providers: {} }];
+server["api/results"] = () => [200, []];
+server["api/state"] = () => [200, { setup: [], video, trim: [0, 1], job: { kind: "make", state: "cancelled", seconds: [null, null, null, null, null], error: "" },
+  queue: [{ id: "q", name: "b.mp4" }], queue_failed: [{ name: "c.mp4", error: "No person was found." }] }];
+await import("./app.js"); await wait();
+assert.equal(document.body.dataset.view, "failed");
+assert.equal($("queueList").children.length, 1);
+assert.match($("queueFailed").children[0].textContent, /c\.mp4.*No person was found/);
+""")
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_a_failed_change_is_told_when_a_waiting_video_follows_at_once(tmp_path: Path, older: bool) -> None:
+    _run(tmp_path, f"const older = {str(older).lower()};" + r"""
+const video = { id: "v", name: "a.mp4", width: 2, height: 2, fps: 25, frames: 25, duration: 1 }, seconds = [null, null, null, null, null];
+let state = { setup: [], video: older ? null : video, trim: older ? null : [0, 1], queue: [], queue_failed: [], last: null, job: { kind: "change", state: "running", stage: 0, seconds, files: [], warnings: [], frames: 25 } };
+server["api/ai"] = () => [200, { providers: {} }]; server["api/results"] = () => [200, []];
+server["api/preview.json"] = () => [404, { error: "x" }]; server["api/project"] = () => [404, { error: "x" }];
+server["api/state"] = () => [200, state];
+import("./app.js"); await wait();
+assert.equal(document.body.dataset.view, "done");
+state = { ...state, trim: [0, 1], video: { ...video, id: "w", name: "b.mp4" }, last: { kind: "change", state: "failed", error: "The disk is full.", name: "a" },
+  job: { kind: "make", state: "running", stage: 1, seconds, done: 0, total: 0, elapsed: 0 } }; await wait();
+assert.equal(document.body.dataset.view, "running");
+assert.match($("notice").textContent, /The disk is full/);
+const asked = calls.length; await wait(); assert.ok(calls.length > asked, "the page follows the new job");
+state = { ...state, job: { ...state.job, state: "cancelled" } }; await wait();
+""")
+
+
+def test_a_video_that_starts_while_others_are_still_uploaded_is_shown(tmp_path: Path) -> None:
+    _run(tmp_path, r"""
+const video = { id: "v", name: "a.mp4", width: 2, height: 2, fps: 25, frames: 25, duration: 1 }, seconds = [null, null, null, null, null];
+const done = { kind: "make", state: "done", stage: 4, seconds, files: [], warnings: [], frames: 25 };
+let state = { setup: [], video, trim: [0, 1], queue: [], queue_failed: [], last: null, job: done };
+server["api/ai"] = () => [200, { providers: {} }]; server["api/results"] = () => [200, []];
+server["api/preview.json"] = () => [404, { error: "x" }]; server["api/project"] = () => [404, { error: "x" }];
+server["api/state"] = () => [200, state];
+globalThis.URL = { createObjectURL: () => "blob:x", revokeObjectURL() {} };
+globalThis.XMLHttpRequest = class { constructor() { this.upload = {}; } open() {} setRequestHeader() {} getResponseHeader() { return "application/json"; } abort() {}
+  addEventListener(name, f) { this["on" + name] = f; }
+  send() { this.status = 200; this.response = { ...video, id: "w" }; this.responseText = JSON.stringify(this.response); this.onload(); } };
+server["api/start"] = () => { state = { ...state, video: { ...video, id: "w" }, job: { kind: "make", state: "running", stage: 1, seconds, done: 0, total: 0, elapsed: 0 } }; return [200, state.job]; };
+await import("./app.js"); await wait();
+assert.equal(document.body.dataset.view, "done");
+$("moreFiles").onchange({ target: { files: [{ name: "b.mp4", type: "video/mp4" }], value: "" } }); await wait();
+assert.equal(JSON.parse(calls.find((c) => c.route === "api/start").body).queue, true);
+assert.equal(document.body.dataset.view, "running");
+state = { ...state, job: { ...state.job, state: "cancelled" } }; await wait();
+""")

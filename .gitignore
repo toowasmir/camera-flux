@@ -25,3 +25,11 @@ output/
 
 # graphify code map (local, regenerated)
 graphify-out/
+dist/
+
+# uv and the work files of update.bat
+.tools/
+
+# files of yours that update.bat replaced, and copies that were never finished
+kept-changes/
+*.cf-new

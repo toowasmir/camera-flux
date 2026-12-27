@@ -139,6 +139,23 @@ def joint_positions(motion: Motion) -> np.ndarray:
 
 
 @dataclass
+class Evidence(_Saved):
+    """What the picture itself showed, to compare a motion with. On the clip's timeline.
+
+    It is resampled the way the motion is, so both share its timing: at most 0.4 frame off at 25 fps.
+    """
+
+    keypoints: np.ndarray  # (T, J, 3): x, y in clip pixels and confidence in [0, 1]; same joints as Motion
+    camera_rotations: np.ndarray  # (T, 3, 3) world_from_camera of the real camera on each frame
+    camera_positions: np.ndarray  # (T, 3) its centre in world space
+
+    def __post_init__(self) -> None:
+        _expect("keypoints", self.keypoints, (None, None, 3))
+        _expect("camera_rotations", self.camera_rotations, (len(self.keypoints), 3, 3))
+        _expect("camera_positions", self.camera_positions, (len(self.keypoints), 3))
+
+
+@dataclass
 class PoseResult:
     """Everything the pose stage hands over."""
 
@@ -147,7 +164,10 @@ class PoseResult:
     camera: Camera
     # (T, J) in [0, 1], on the clip's timeline: how well each joint was seen in the picture. None if unknown.
     confidence: np.ndarray | None = None
+    evidence: Evidence | None = None  # None if the 2D keypoints do not fit the skeleton
 
     def __post_init__(self) -> None:
         if self.confidence is not None:
             _expect("confidence", self.confidence, self.motion.rotations.shape[:2])
+        if self.evidence is not None:
+            _expect("evidence.keypoints", self.evidence.keypoints, (*self.motion.rotations.shape[:2], 3))

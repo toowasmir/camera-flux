@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import math
 import subprocess
@@ -69,6 +70,7 @@ def _install_standins(
             raise (fail_exc if fail_exc is not None else CameraFluxError(f"failed in {stage}"))
 
     fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = type("Tensor", (), {})  # scipy looks for it
     fake_torch.cuda = types.SimpleNamespace(
         is_available=lambda: cuda_available,
         mem_get_info=lambda: (free_vram, 12 * 1024**3),
@@ -120,6 +122,7 @@ def _install_standins(
         monkeypatch.setattr(camera_flux, name, mod, raising=False)
 
     fake_video.prepare_video = prepare_video
+    fake_video.iter_frames = lambda clip: iter(())  # the real understand package imports it
     fake_video.MaskWriter = MaskWriter
     set_submod("video", fake_video)
 
@@ -163,10 +166,31 @@ def _install_standins(
     set_submod("matte", fake_matte)
 
     fake_fill = types.ModuleType("camera_flux.fill")
-    fake_fill.fill_hidden = lambda motion, confidence, weights_dir, *, contacts=(): types.SimpleNamespace(
-        motion=motion, spans=[]
-    )
+    fake_fill.make_versions = lambda motion, confidence, weights_dir, *, contacts=(): []
     set_submod("fill", fake_fill)
+
+    class Project:
+        def __init__(self, folder: Path, clip: Clip, pose: Any, **given: Any) -> None:
+            self.folder, self.clip, self.pose, self.layers = folder, clip, pose, given["layers"]
+            self.edits, self.given = [], given
+
+        def motion(self) -> Motion:
+            rotations = self.pose.motion.rotations.copy()
+            root = self.pose.motion.root_positions.copy()
+            for layer in self.layers:
+                version = layer.versions[layer.chosen]
+                rotations[layer.start : layer.end] = version.rotations
+                root[layer.start : layer.end] = version.root_positions
+            return dataclasses.replace(self.pose.motion, rotations=rotations, root_positions=root)
+
+        def save(self) -> None:
+            maybe_fail("project_save")
+            (self.folder / ".project").mkdir(exist_ok=True)
+            fake_project.saved.append({"layers": list(self.layers), "edits": list(self.edits), "pose": self.pose, **{k: v for k, v in self.given.items() if k not in ("layers", "edits")}})
+
+    fake_project = types.ModuleType("camera_flux.project")
+    fake_project.create, fake_project.saved = Project, []
+    set_submod("project", fake_project)
 
     fake_quality = types.ModuleType("camera_flux.quality")
     fake_quality.measure = lambda motion: types.SimpleNamespace(total=87.25)

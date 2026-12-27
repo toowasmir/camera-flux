@@ -11,6 +11,7 @@ from pathlib import Path
 
 from camera_flux.ui._system import LOCK_FILENAME
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 _WINDOWS_RESERVED = {
     "CON",
     "PRN",

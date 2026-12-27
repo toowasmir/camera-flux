@@ -60,11 +60,20 @@ def _fakes(monkeypatch, *, spans=(), edits=(), fill_error=None, ask_error=None, 
         monkeypatch.setattr(target, child, mod, raising=False)
         return mod
 
-    def fill_hidden(motion, confidence, weights_dir, *, contacts=()):
+    def make_versions(motion, confidence, weights_dir, *, contacts=()):
         log["fill"].append({"confidence": confidence, "contacts": list(contacts)})
         if fill_error:
             raise CameraFluxError(fill_error)
-        return types.SimpleNamespace(motion=motion, spans=list(spans))
+        layers = []
+        for start, end in spans:  # version 0 is the motion as read, version 1 the chosen AI one
+            read, made = (
+                types.SimpleNamespace(
+                    kind=kind, score=50.0, rotations=motion.rotations[:1], root_positions=motion.root_positions[:1]
+                )
+                for kind in ("read", "ai")
+            )
+            layers.append(types.SimpleNamespace(start=start, end=end, chosen=1, versions=[read, made]))
+        return layers
 
     def ask(sheets, motion, request, provider):
         log["ask"].append({"sheets": sheets, "request": request, "provider": provider})
@@ -101,7 +110,7 @@ def _fakes(monkeypatch, *, spans=(), edits=(), fill_error=None, ask_error=None, 
         plan.contacts = anchor(plan, motion)
         return plan.contacts
 
-    module("fill", fill_hidden=fill_hidden, Contact=Contact)
+    module("fill", make_versions=make_versions, Contact=Contact)
     understand = module(
         "understand",
         get_provider=get_provider,
@@ -147,11 +156,11 @@ def test_camera_choice(run, monkeypatch, args, mode):
 
 
 def test_fill_runs_by_default_and_names_the_made_seconds(run, monkeypatch, capsys):
-    log = _fakes(monkeypatch, spans=[(12, 36)])
+    log = _fakes(monkeypatch, spans=[(1, 3)])
     assert run() == 0
     assert log["fill"] == [{"confidence": None, "contacts": []}]
     assert _call(run.calls, "ensure_weights")["fill"] is True
-    assert "0.5-1.5 s" in capsys.readouterr().out
+    assert "0.0-0.1 s" in capsys.readouterr().out
     assert not (run.out / "plan.json").exists()
 
 
@@ -253,7 +262,7 @@ def test_earlier_plan_is_used_and_nothing_is_sent(run, monkeypatch, tmp_path):
     [("yes q1\n", 1), ("no q1\n", 0), ("yes\n", 0), ("yes q0\n", 0)],  # an answer to another question
 )
 def test_window_consent_goes_through_json_and_stdin(run, monkeypatch, capsys, answer, asked):
-    log = _fakes(monkeypatch, spans=[(0, 24)], edits=[Edit("mirror")])
+    log = _fakes(monkeypatch, spans=[(0, 4)], edits=[Edit("mirror")])
     monkeypatch.setattr("secrets.token_hex", lambda n=None: "q1")
     monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
     assert run("--ai", "openai", "--progress-json") == 0
@@ -267,7 +276,7 @@ def test_window_consent_goes_through_json_and_stdin(run, monkeypatch, capsys, an
         "destination": "openai.example",
         "sheets": ["sheet_01.jpg", "sheet_02.jpg"],
     }
-    assert by_kind["filled"]["spans"] == [[0.0, 1.0]]
+    assert by_kind["filled"]["spans"] == [[0.0, 0.17]]
     assert len(log["ask"]) == asked
     assert ("understood" in by_kind) == bool(asked)
     assert ("edited_frames" in by_kind["done"]) == bool(asked)
@@ -303,7 +312,7 @@ def test_a_broken_optional_step_never_costs_the_result(run, monkeypatch, capsys,
     def broken(*args, **kwargs):
         raise error
 
-    module, name = {"fill": ("fill", "fill_hidden"), "sheets": ("understand", "make_sheets"), "ask": ("understand", "ask"),
+    module, name = {"fill": ("fill", "make_versions"), "sheets": ("understand", "make_sheets"), "ask": ("understand", "ask"),
                     "anchor": ("understand", "anchor"), "edit": ("edit", "apply_edits")}[step]
     monkeypatch.setattr(sys.modules[f"camera_flux.{module}"], name, broken)
     assert run("--ai", "openai", "--request", "mirror") == 0
@@ -328,7 +337,7 @@ def test_the_log_of_an_ai_failure_holds_no_secret(run, monkeypatch, capsys):
     assert "sk-secret" not in captured.out + captured.err
 
 
-@pytest.mark.parametrize("step", ["fill_hidden", "ask"])
+@pytest.mark.parametrize("step", ["make_versions", "ask"])
 def test_cancel_still_stops_in_an_optional_step(run, monkeypatch, step):
     _fakes(monkeypatch)
     monkeypatch.setattr(sys, "stdin", Tty("y\n"))
@@ -336,6 +345,6 @@ def test_cancel_still_stops_in_an_optional_step(run, monkeypatch, step):
     def cancelled(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(sys.modules[f"camera_flux.{'fill' if step == 'fill_hidden' else 'understand'}"], step, cancelled)
+    monkeypatch.setattr(sys.modules[f"camera_flux.{'fill' if step == 'make_versions' else 'understand'}"], step, cancelled)
     assert run("--ai", "openai") == 130
     assert not (run.out / "motion.bvh").exists()

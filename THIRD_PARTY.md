@@ -65,9 +65,17 @@ Licence metadata checked against PyPI JSON and primary repositories on
 | `trimesh` | `5.2.5` | pose | MIT | https://pypi.org/project/trimesh/ |
 | `usd-core` | `26.11` | pose (`py-soma-x`) | LicenseRef-TOST-1.0 (Tomorrow Open Source Technology License 1.0) | https://openusd.org |
 | `warp-lang` | `1.20.1` | pose (`py-soma-x`) | Apache-2.0 | https://developer.nvidia.com/warp-python |
+| `pywebview` | `6.2.1` | program window | BSD-3-Clause | https://github.com/r0x0r/pywebview |
+| Microsoft WebView2 SDK (DLLs inside the `pywebview` wheel) | as bundled | program window | BSD-style licence of Microsoft (`Microsoft.Web.WebView2` NuGet package) | https://www.nuget.org/packages/Microsoft.Web.WebView2 |
+| WebView2 Runtime | part of Windows 11, not installed by camera-flux | program window | Microsoft software licence terms | https://developer.microsoft.com/microsoft-edge/webview2/ |
+| `pythonnet`, `clr-loader` | `3.2.1`, `0.3.1` | program window | MIT | https://github.com/pythonnet/pythonnet |
+| `bottle`, `proxy-tools` | `0.13.5`, `0.1.0` | program window (`pywebview` needs them) | MIT | https://pypi.org/project/bottle/ |
+| `typing-extensions` | `4.16.0` | program window, torch | PSF-2.0 | https://github.com/python/typing_extensions |
+| `cffi`, `pycparser` | `2.1.1`, `3.12` | program window (`clr-loader`) | MIT-0, BSD-3-Clause | https://pypi.org/project/cffi/ |
+| `uv` (downloaded into `.tools/` by `install.bat`) | `0.13.12` | installer | MIT OR Apache-2.0 | https://github.com/astral-sh/uv |
 | `pytest` | `9.2.0` | dev only | MIT | https://docs.pytest.org/en/latest/ |
 | **Blender** (external executable, 4.5+) | user-installed | export (optional FBX subprocess) | GPLv2+ / GPLv3 (never bundled or imported in-process) | https://www.blender.org/download/ |
 
 Note: Transitive dependencies installed by `requirements/pose.txt`,
-`requirements/matte.txt`, `requirements/torch.txt`, and `requirements/dev.txt`
+`requirements/matte.txt`, `requirements/torch.txt`, `requirements/window.txt`, and `requirements/dev.txt`
 retain their own licences as distributed on PyPI.

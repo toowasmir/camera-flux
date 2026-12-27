@@ -1,0 +1,2 @@
+# cmd needs Windows line ends, also in the zip that GitHub makes.
+*.bat -text

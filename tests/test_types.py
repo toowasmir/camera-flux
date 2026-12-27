@@ -50,3 +50,14 @@ def test_reflections_and_nan_are_rejected(motion):
 
 def test_default_focal_length_is_the_diagonal():
     assert default_intrinsics(300, 400)[0, 0] == 500
+
+
+def test_evidence_must_fit_the_motion():
+    import pytest
+
+    from camera_flux.types import Evidence
+
+    good = Evidence(np.zeros((4, 77, 3)), np.tile(np.eye(3), (4, 1, 1)), np.zeros((4, 3)))
+    assert good.keypoints.shape == (4, 77, 3)
+    with pytest.raises(ValueError, match="camera_positions"):
+        Evidence(np.zeros((4, 77, 3)), np.tile(np.eye(3), (4, 1, 1)), np.zeros((3, 3)))

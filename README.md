@@ -6,15 +6,15 @@
 2. A per-frame actor matte (`mask.mp4`)
 3. A static camera (`camera.json`, and embedded in `motion.fbx`)
 
-It can also put the movement on your own character, let a motion model fill in legs that the video does not show, and change the movement after a written request (optional, with an AI of your choice).
+It compares its own result with the video and corrects it, lets a motion model fill in legs that the video does not show, offers several versions of such parts, and puts the movement on your own character. A written request with an AI of your choice is optional.
 
-Start the window with a double click on `camera-flux.bat`, or use the command line:
+Double-click `install.bat` once ([Install](#install)), then `camera-flux.bat`. Or use the command line:
 
 ```powershell
 .venv\Scripts\python.exe main.py video.mp4
 ```
 
-Use `.venv\Scripts\python.exe` (not plain `python`, which often points to another Python without the installed packages). Results are written to `output/<video name>/` (or the folder given with `-o`):
+Use `.venv\Scripts\python.exe` (not plain `python`, which often points to another Python without the installed packages). Several videos in one call are done one after the other. Results are written to `output/<video name>/` (or the folder given with `-o`):
 
 | File | Purpose |
 | --- | --- |
@@ -22,19 +22,31 @@ Use `.venv\Scripts\python.exe` (not plain `python`, which often points to anothe
 | `motion.fbx` | Same skeleton animation plus the static camera. Requires Blender 4.5 or newer; skipped with a message if not found. |
 | `mask.mp4` | Greyscale actor matte (VP9), one frame per timeline frame at the source resolution. Video codecs require even dimensions, so an odd source side loses its last row or column. |
 | `camera.json` | Camera intrinsics, static camera pose (`rotation`, `position`), image size, fps, and coordinate conventions. |
-| `motion_edited.bvh`, `motion_edited.fbx` | Only with a request or a plan: the movement with your changes. The original files stay. |
+| `motion_edited.bvh`, `motion_edited.fbx` | Only if you change the movement: the result with your changes. The original files stay. |
 | `plan.json` | Only with an AI: what it understood. `--plan plan.json` uses it again and sends nothing. |
 
 ## The window
 
-`camera-flux.bat` opens a page in your browser. It is served by your own PC and cannot be reached from the network.
+`camera-flux.bat` opens the program in a window of its own. Everything in it comes from your own PC and cannot be reached from the network.
 
-1. **Choose a video** and the part of it that you want.
+1. **Choose a video** and the part of it that you want. If you choose several, the others wait and are done one after the other.
 2. **Check the settings.** The camera is measured from the picture, and hidden legs are filled in by AI, unless you change it.
 3. **Make the animation.** You can cancel at any time.
-4. **Look at the result** as a skeleton, a cut-out or in 3D, open it in Blender, or put it on your character.
+4. **Look at the result** as a skeleton, a cut-out or in 3D, open it in Blender, or put it on your character. Earlier results are listed on the first page.
 
 ![The camera-flux window: the skeleton over the video, with the finished files on the right](docs/images/window.jpg)
+
+### Change the movement
+
+A finished result can be changed without reading the video again. Under the picture, striped parts were made by AI, and orange marks where the movement leaves the video.
+
+- **Another version:** for each part made by AI you can choose between several versions and the movement as it was read from the video.
+- **Make a part again:** select any part of up to 8 seconds and let the AI make it anew: only the legs, or the whole body.
+- **Speed, jump height, softer landing, mirror, cut:** written to `motion_edited.*`; the first files stay.
+
+Results of version 0.2 can be opened, but not changed.
+
+![Changing a part of the movement: versions on the right, parts made by AI striped below the picture](docs/images/change.jpg)
 
 ### Put it on my character
 
@@ -47,6 +59,8 @@ Choose an FBX, GLB, VRM or Blender file that has a skeleton. The bones are recog
 ## What the AI does
 
 **Hidden legs (on this PC, on by default).** When a fence, a table or the edge of the picture hides the legs, their movement cannot be read from the video. NVIDIA Kimodo then makes up the movement between the frames in which the legs were seen. It is a believable movement, not a measurement of what the person did. The program says which seconds were made this way. `--no-fill` turns it off.
+
+How far off is it? We covered visible legs in six test clips and compared: the first guess of the pose model was 18 cm away from the legs on average, the version that the program chooses 20 cm, the best of its versions 18 cm. So the AI does not know better where the legs were; what it adds is steps that look right. If a part looks wrong, choose another version or the movement as it was read.
 
 **Understanding the video and your wish (optional, off by default).** A vision model looks at a few still pictures, marks when hands and feet touch something, and turns your request into changes from a fixed list: cut, faster or slower, mirror, jump height, softer landing. If you want something that is not in the list, it tells you so.
 
@@ -64,44 +78,61 @@ Choose an FBX, GLB, VRM or Blender file that has a skeleton. The bones are recog
 .venv\Scripts\python.exe main.py jump.mp4 --ai chatgpt --request "make the jump higher and the landing softer"
 ```
 
+## How good is the result?
+
+The program draws the skeleton back onto the video, finds where it leaves the person, corrects the movement there and looks again (`--no-refine` turns this off). It then shows two scores:
+
+- **Fits the video** (likeness): how well the skeleton covers the person where the person was seen. One camera cannot check the depth.
+- **Steady and smooth:** whether planted feet stay still and the movement does not jump.
+
+Our test clips, before and after the correction (hidden legs are filled in after that, which changes the numbers a little):
+
+| Clip | Fits the video | Steady and smooth |
+| --- | --- | --- |
+| Dance, tripod | 87 → 94 | 99 → 100 |
+| Dance, handheld (1) | 91 → 95 | 87 → 92 |
+| Dance, handheld (2) | 87 → 94 | 91 → 95 |
+| Fence vault, tripod | 80 → 91 | 77 → 80 |
+| Wall run, moving camera | 89 → 90 | 32 → 39 |
+| Dance with extreme close-ups | 47 → 57 | 78 → 80 |
+
+These are six clips from one development PC, not a scientific benchmark. The wall run still needs clean-up by hand, and close-ups that show only a part of the body are not reliable. `scripts/benchmark.py` measures your own clips.
+
 ## Requirements
 
-- **OS:** Windows 11
-- **Python:** 3.12 (`uv` can install it automatically; Python 3.11 is not supported by the pinned `numpy` and `scipy` versions)
-- **GPU:** NVIDIA GPU with CUDA drivers (at least 6 GiB free VRAM required at startup). Tested only on an **RTX 5070 (12 GB VRAM)** with **16 GB RAM**.
-- **Tools:** `git` on `PATH` (used during install to fetch GEM-X from GitHub)
+- **OS:** 64-bit Windows 11 (Windows 10 is not tested)
+- **GPU:** NVIDIA GPU with 8 GB or more and driver 580 or newer (at least 6 GiB free VRAM required at startup). Tested only on an **RTX 5070 (12 GB VRAM)** with **16 GB RAM**.
+- **Python and Git** are not needed: the installer brings its own Python 3.12.
 - **Disk:** About **4 GB** for the virtual environment plus about **9 GB** for downloaded model weights (about **13 GB** total, plus extra space for temporary video files in the output folder)
 - **Optional:** **Blender 4.5 or newer** for `motion.fbx` export (tested with **Blender 5.3.1**). No system `ffmpeg`, C++ compiler, or CUDA Toolkit is needed.
 
-**Not tested:** Linux, macOS, GPUs other than the RTX 5070, and installation with plain `pip` instead of `uv`.
+**Not tested:** other PCs than the one it was made on, Windows 10, Linux, macOS, GPUs other than the RTX 5070, and installation with plain `pip` instead of `uv`.
 
 ## Install
 
-Clone the repository and open a PowerShell window inside it (requires [uv](https://docs.astral.sh/uv/getting-started/installation/) and `git` on `PATH`):
+No Git, no Python and no administrator rights are needed.
+
+1. Download the program: **Code → Download ZIP** on the GitHub page, and unpack it to a short folder such as `C:\camera-flux` (not inside OneDrive).
+2. Double-click **`install.bat`**. It checks the PC, downloads a pinned `uv` into `.tools\` (checksum checked), makes `.venv\`, installs the pinned packages (several GB), tests the graphics card and offers a desktop shortcut.
+3. Start **`camera-flux.bat`** (or the shortcut). The models (about 9 GB) are downloaded at the first start, after you accept their licences.
+
+If the installation stops, the window says why; run `install.bat` again and it continues. Nothing system-wide is changed: the only things outside the folder are uv's Python and package cache and the shortcut. If Windows warns about a downloaded script, choose "More info → Run anyway".
+
+**Updating:** close camera-flux and double-click **`update.bat`**. Nothing looks for updates by itself. Your videos, results, models and your own files stay. If you changed a program file, your version is copied to `kept-changes\` first. An update that was stopped half way is taken back the next time you start any of the `.bat` files. The update is downloaded from GitHub over HTTPS and is trusted on that basis alone: it has no signature. In a `git clone`, it runs `git pull --ff-only`.
+
+**Window:** camera-flux opens in its own window (WebView2, part of Windows 11). If that cannot start, it opens in Edge or your default browser. The window remembers its size and place in `output\`.
+
+### By hand (developers)
 
 ```powershell
-git clone https://github.com/toowasmir/camera-flux.git
-cd camera-flux
-
-# 1. Install Python 3.12 (user-level) and create a virtual environment
-uv python install 3.12
 uv venv --python 3.12 .venv
-
-# 2. Install pinned PyTorch (CUDA 13.2)
-uv pip install --python .venv\Scripts\python.exe -r requirements/torch.txt --index-strategy unsafe-best-match
-
-# 3. Install base, pose, and matte dependencies
-uv pip install --python .venv\Scripts\python.exe -r requirements/base.txt -r requirements/pose.txt -r requirements/matte.txt --index-strategy unsafe-best-match
-
-# 4. Verify the GPU and PyTorch setup (exit code 0 means pass)
+uv pip install --python .venv\Scripts\python.exe -r requirements/torch.txt -r requirements/base.txt -r requirements/pose.txt -r requirements/matte.txt -r requirements/window.txt --index-strategy unsafe-best-match
 .venv\Scripts\python.exe scripts\check_env.py
 ```
 
-`--index-strategy unsafe-best-match` lets `uv` fetch `torch` and `torchvision` from PyTorch's `cu132` wheel index while resolving the other packages from PyPI.
+`scripts\check_env.py` exit codes: `2` = `torch` missing, `3` = DLL load error, `4` = CPU-only PyTorch, `5` = no CUDA device, `6` = GPU architecture missing from the PyTorch build, `7` = GPU compute check failed.
 
 **Note for RTX 50 cards:** `requirements/torch.txt` pins `torch==2.15.0+cu132` (not `2.16.0+cu132`). The `cu132` wheel includes `sm_120` support for RTX 50-series GPUs and bundles CUDA/cuDNN in one wheel. PyTorch `2.16.0` removed `torch.jit.*` APIs still used by the SAM 3D Body fallback, optional GEM-X Hand Pose (`SOMA-X`), and the upstream `sam2` image predictor. `pillow==12.3.0` is also pinned to satisfy GEM-X's `pillow>=10,<13` requirement.
-
-If `scripts/check_env.py` exits non-zero, check the printed error: `2` = `torch` missing, `3` = DLL load error, `4` = CPU-only PyTorch, `5` = no CUDA device, `6` = GPU architecture missing from the PyTorch build, `7` = GPU compute check failed.
 
 ## First run
 
@@ -130,12 +161,13 @@ Total default download: **8.40 GiB (9.02 GB, 23 files)**. Adding `--refiner vitm
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `video` | *(required)* | Input video file. |
-| `-o`, `--output` | `output/<video name>` | Output folder. |
+| `video` | *(required)* | Input video file, or several of them. |
+| `-o`, `--output` | `output/<video name>` | Output folder. With several videos: the folder above theirs. |
 | `--start` | `0` | Start time in seconds. |
 | `--duration` | *(full clip)* | Duration to process in seconds. |
 | `--camera` | `auto` | `auto` measures from the picture whether the camera moved; `still` or `moving` sets it by hand. |
 | `--handheld` | off | Same as `--camera moving`. |
+| `--no-refine` | off | Do not correct the movement against the video. |
 | `--no-fill` | off | Do not let the motion model fill in hidden legs. |
 | `--ai` | off | `local`, `chatgpt`, `openai`, `gemini` or `claude`: let a vision model look at a few pictures. Asks before sending them. |
 | `--ai-url` | Ollama on this PC | Address of the model server for `--ai local`. |
@@ -161,7 +193,23 @@ Total default download: **8.40 GiB (9.02 GB, 23 files)**. Adding `--refiner vitm
 .venv\Scripts\python.exe main.py clip.mp4 --refiner vitmatte --blender "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --yes
 ```
 
-### Using the results in Blender
+### Changing a result on the command line
+
+```powershell
+.venv\Scripts\python.exe -m camera_flux.project output\clip show            # parts, versions, scores
+.venv\Scripts\python.exe -m camera_flux.project output\clip choose 0 2      # part 0, version 2 (version 0: as read from the video)
+.venv\Scripts\python.exe -m camera_flux.project output\clip redo 1.2 2.4    # make seconds 1.2 to 2.4 again
+```
+
+### Blender add-on
+
+```powershell
+.venv\Scripts\python.exe scripts\build_addon.py
+```
+
+makes a zip in `dist\`. In Blender choose **Edit → Preferences → Get Extensions → Install from Disk** and select it. The add-on appears in the sidebar of the 3D view (key **N**) under **camera-flux**: import a result with skeleton, camera and the cut-out person, put the movement on your active armature, or start camera-flux for a video in the background. Tested with Blender 5.3.1 only.
+
+### Using the results in Blender without the add-on
 
 - Import `motion.fbx` via **File -> Import -> FBX (.fbx)** using the default import settings: video frame `k` lands on Blender frame `k` (starting at `1`).
 - `motion.fbx` contains the 77-joint SOMA armature and the static camera. You can also import `motion.bvh` directly via **File -> Import -> Motion Capture (.bvh)**.
@@ -173,7 +221,7 @@ Neither Unity nor Unreal imports `.bvh` natively, so use `motion.fbx` (and `mask
 
 ## Filming tips and limitations
 
-- **Framing:** Keep one main actor with the whole body visible in the frame. Hidden legs are made up by AI and are less exact than visible ones; parts longer than 8 seconds are not filled in.
+- **Framing:** Keep one main actor with the whole body visible in the frame. Hidden legs are made up by AI and are less exact than visible ones; parts longer than 8 seconds are not filled in. When the person comes so close that only the chest is in the picture, the skeleton can sit too high.
 - **Camera:** A tripod gives the best result. A moving camera is detected and handled, but this is experimental: it needs a background with visible detail, the path over the floor can drift, and the exported camera does not match the picture. Disable electronic image stabilization (EIS) and avoid changing zoom during a shot.
 - **Hard movements are experimental:** vaults, wall runs and other parkour need clean-up by hand. The program does not know the fence or the wall, so hands may not rest on it exactly.
 - **Static camera position:** The exported camera position does not move. Walking shots can drift.
@@ -218,9 +266,13 @@ Peak VRAM in use on the machine was about **5 GB**, including the desktop.
 - `camera_flux/pose/` — detects and tracks the actor (YOLOX-X + ByteTrack), estimates 77-joint SOMA motion and camera (GEM-X + SOMA-X), and removes slow floor drift.
 - `camera_flux/fill/` — fills spans with hidden legs (NVIDIA Kimodo, small copied part in `camera_flux/_vendor/kimodo/`).
 - `camera_flux/understand/`, `camera_flux/edit.py` — the optional AI: picture sheets, providers, checked answers, and the changes to the movement.
+- `camera_flux/likeness.py`, `camera_flux/refine/` — compare the movement with the video, and correct it.
+- `camera_flux/project.py` — keeps what is needed to change a result later (hidden folder `.project` in the output folder).
 - `camera_flux/quality.py` — scores how steady the feet are and how smooth the movement is: `python -m camera_flux.quality motion.bvh`.
 - `camera_flux/retarget.py`, `blender/retarget.py` — put the movement on your character.
-- `camera_flux/ui/` — the window (a server for this PC only, and its page).
+- `camera_flux/ui/` — the window (a server for this PC only, its page, and the program window).
+- `blender/addon/` — the Blender add-on.
+- `install.bat`, `update.bat`, `scripts/*.ps1` — installer and updater. After a change of a tracked file, `scripts\update.ps1 -WriteManifest` renews the list of shipped files.
 - `camera_flux/matte/` — tracks the actor mask (SAM 2.1 Base+), builds a trimap, refines edges (`guided` or `vitmatte`), and smooths flicker with DIS optical flow.
 - `camera_flux/export/` — writes `motion.bvh`, `camera.json`, and runs Blender in background mode for `motion.fbx`.
 - `blender/export_fbx.py` — standalone Blender script that imports the BVH, keys the rest pose at frame `-1`, stores the clip on frames `0..F-1`, adds the static camera, and exports FBX.

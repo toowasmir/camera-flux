@@ -15,7 +15,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
 from camera_flux._errors import is_oom_error
-from camera_flux.types import ActorTrack, Camera, CameraFluxError, Clip, Motion, PoseResult
+from camera_flux.types import ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult
 
 from ._convert import (
     build_intrinsics,
@@ -480,15 +480,14 @@ def _on_somebody_else(keypoints: np.ndarray, boxes: np.ndarray | None) -> bool:
     )
 
 
-def _clip_confidence(
+def _seen_keypoints(
     keypoints: np.ndarray,
     observed: np.ndarray,
-    sample_pos: np.ndarray,
     others: list[np.ndarray] | None,
     joints: int,
     size: tuple[int, int],
 ) -> np.ndarray | None:
-    """2D keypoint confidence ``(T, J)`` on the clip timeline.
+    """Keypoints ``(M, J, 3)`` whose confidence is 0 where they say nothing about the actor.
 
     A frame without a detector box keeps it as long as its keypoints continue, frame by
     frame, from those of a detected frame and do not sit on another person (``others``:
@@ -517,7 +516,46 @@ def _clip_confidence(
             else:
                 previous = None
     seen[~usable] = 0.0
-    return np.clip(resample_positions(seen, sample_pos), 0.0, 1.0).astype(np.float32)
+    points[:, :, 2] = seen
+    return points
+
+
+def _clip_confidence(
+    keypoints: np.ndarray,
+    observed: np.ndarray,
+    sample_pos: np.ndarray,
+    others: list[np.ndarray] | None,
+    joints: int,
+    size: tuple[int, int],
+) -> np.ndarray | None:
+    """2D keypoint confidence ``(T, J)`` on the clip timeline, see ``_seen_keypoints``."""
+    points = _seen_keypoints(keypoints, observed, others, joints, size)
+    if points is None:
+        return None
+    return np.clip(resample_positions(points[:, :, 2], sample_pos), 0.0, 1.0).astype(np.float32)
+
+
+def _clip_keypoints(
+    keypoints: np.ndarray,
+    observed: np.ndarray,
+    sample_pos: np.ndarray,
+    others: list[np.ndarray] | None,
+    joints: int,
+    size: tuple[int, int],
+) -> np.ndarray | None:
+    """x, y and ``_clip_confidence`` of every joint ``(T, J, 3)`` on the clip timeline."""
+    confidence = _clip_confidence(keypoints, observed, sample_pos, others, joints, size)
+    if confidence is None:
+        return None
+    points = _seen_keypoints(keypoints, observed, others, joints, size)
+    before = np.floor(sample_pos).astype(np.int64)
+    after = np.minimum(before + 1, len(points) - 1)
+    a, b = points[before], points[after]
+    weight = np.broadcast_to((sample_pos - before)[:, None], a.shape[:2])
+    # A position that cannot be used is never mixed into one that can.
+    weight = np.where(b[:, :, 2] == 0, 0.0, np.where(a[:, :, 2] == 0, 1.0, weight))[:, :, None]
+    xy = (1.0 - weight) * a[:, :, :2] + weight * b[:, :, :2]
+    return np.concatenate([xy, confidence[:, :, None]], axis=2)
 
 
 def _check_track_visibility(observed_primary: np.ndarray) -> None:
@@ -1007,7 +1045,7 @@ def _run_pipeline(
             tracks.boxes_xyxy, tracks.observed_primary, sample_pos
         )
         track = ActorTrack(boxes=boxes_clip, visible=vis_clip)
-        confidence = _clip_confidence(
+        seen_args = (
             keypoints_np,
             tracks.observed_primary,
             sample_pos,
@@ -1015,6 +1053,17 @@ def _run_pipeline(
             len(motion.parents),
             (clip.width, clip.height),
         )
+        confidence = _clip_confidence(*seen_args)
+        evidence = None
+        clip_keypoints = _clip_keypoints(*seen_args)
+        if clip_keypoints is not None:
+            if moving:  # the real camera, not the one static camera that is exported
+                cam_rot = resample_rotations(r_wc, sample_pos)
+                cam_at = resample_positions(cam_path, sample_pos) - origin_offset
+            else:
+                cam_rot = np.tile(camera.rotation, (clip.frame_count, 1, 1))
+                cam_at = np.tile(camera.position, (clip.frame_count, 1))
+            evidence = Evidence(clip_keypoints, cam_rot, cam_at)
 
         diagnostics["world_origin_offset"] = origin_offset
         diagnostics["motion_30"] = motion_30_shifted
@@ -1033,7 +1082,8 @@ def _run_pipeline(
             raise _oom_error(exc) from exc
         raise
 
-    return PoseResult(motion=motion, track=track, camera=camera, confidence=confidence), diagnostics
+    result = PoseResult(motion=motion, track=track, camera=camera, confidence=confidence, evidence=evidence)
+    return result, diagnostics
 
 
 def estimate_motion(

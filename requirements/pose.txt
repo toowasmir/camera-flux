@@ -5,9 +5,9 @@
 #   uv pip install --python .venv\Scripts\python.exe -r requirements/torch.txt -r requirements/base.txt -r requirements/pose.txt --index-strategy unsafe-best-match
 #
 # All packages ship prebuilt win_amd64 wheels for Python 3.12 (no compiler needed).
-# GEM-X itself is pure Python, pinned to an exact commit.
+# GEM-X itself is pure Python: the archive of one exact commit, checked by hash. No Git needed.
 
-gem @ git+https://github.com/NVlabs/GEM-X.git@4aef1452e5df171deff4f293c08e643eb450981e
+gem @ https://github.com/NVlabs/GEM-X/archive/4aef1452e5df171deff4f293c08e643eb450981e.zip#sha256=d8eead6c9c3fbbeff644f00b8cebe9d0882b70ca10775dca81ea2f2a50fbb120
 
 # Direct GEM-X + video-extra pins (onnxruntime-gpu replaces onnxruntime so
 # YOLOX runs on CUDA using torch's bundled CUDA 13 / cuDNN 9 DLLs).

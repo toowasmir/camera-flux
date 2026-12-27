@@ -247,6 +247,58 @@ def _write_curve_keys(action: bpy.types.Action, pbone: bpy.types.PoseBone, prop:
     fc.update()
 
 
+def _write_keys(
+    armature_obj: bpy.types.Object,
+    action: bpy.types.Action,
+    animated_bones: list[str],
+    hips_bone_name: str,
+    raw,
+    frame_count: int,
+    *,
+    first_frame: int,
+    rest_frame: int | None = None,
+    keep_rotation_mode: bool = False,
+) -> None:
+    """Key the packed motion on the armature's active ``action`` (also used by the Blender add-on).
+
+    ``raw``: quats (frame_count, len(animated_bones), 4) w, x, y, z, then hips_loc (frame_count, 3).
+    ``keep_rotation_mode`` leaves Euler and axis-angle bones in their mode, so that other actions still play.
+    """
+    q_count = frame_count * len(animated_bones) * 4
+    rest = [] if rest_frame is None else [float(rest_frame)]
+    frames = rest + [float(first_frame + t) for t in range(frame_count)]
+
+    # Insert one key first so Blender 4.4+/5.x layered action slots/channelbags are initialized.
+    for b_idx, bname in enumerate(animated_bones):
+        pbone = armature_obj.pose.bones[bname]
+        mode = pbone.rotation_mode if keep_rotation_mode else "QUATERNION"
+        pbone.rotation_mode = mode
+        quats = [(1.0, 0.0, 0.0, 0.0)] * len(rest)
+        stride = len(animated_bones) * 4
+        quats += [tuple(raw[t * stride + b_idx * 4 + c] for c in range(4)) for t in range(frame_count)]
+        if mode == "QUATERNION":
+            prop, rows = "rotation_quaternion", quats
+        elif mode == "AXIS_ANGLE":
+            prop = "rotation_axis_angle"
+            rows = [(angle, *axis) for axis, angle in (Quaternion(q).to_axis_angle() for q in quats)]
+        else:
+            prop, rows, previous = "rotation_euler", [], None
+            for q in quats:
+                previous = Quaternion(q).to_euler(mode, previous) if previous else Quaternion(q).to_euler(mode)
+                rows.append(tuple(previous))
+        keyed = [(prop, rows)]
+        if bname == hips_bone_name:
+            hips = [(0.0, 0.0, 0.0)] * len(rest)
+            hips += [tuple(raw[q_count + t * 3 + c] for c in range(3)) for t in range(frame_count)]
+            keyed.append(("location", hips))
+        # Populate all frames in bulk via foreach_set (no scale keyframes!).
+        for name, values in keyed:
+            setattr(pbone, name, values[0])
+            pbone.keyframe_insert(data_path=name, frame=frames[0])
+            for c_idx in range(len(values[0])):
+                _write_curve_keys(action, pbone, name, c_idx, frames, [float(v[c_idx]) for v in values])
+
+
 def _cmd_apply(job: dict) -> None:
     char_path = Path(job["character_path"])
     fbx_path = Path(job["fbx_path"])
@@ -312,36 +364,8 @@ def _cmd_apply(job: dict) -> None:
     action = bpy.data.actions.new(name=action_name)
     anim_data.action = action
 
-    # Ensure every animated bone uses QUATERNION and seed frame -1 (rest pose)
-    # so Blender 4.4+/5.x layered action slots/channelbags are initialized.
-    frames_with_rest = [-1.0] + [float(t) for t in range(frame_count)]
-    for bname in animated_bones:
-        pbone = armature_obj.pose.bones[bname]
-        pbone.rotation_mode = "QUATERNION"
-        pbone.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-        pbone.keyframe_insert(data_path="rotation_quaternion", frame=-1)
-        if bname == hips_bone_name:
-            pbone.location = (0.0, 0.0, 0.0)
-            pbone.keyframe_insert(data_path="location", frame=-1)
-
-    # Populate all frames in bulk via foreach_set (no scale keyframes!).
-    for b_idx, bname in enumerate(animated_bones):
-        pbone = armature_obj.pose.bones[bname]
-        for c_idx in range(4):
-            rest_val = 1.0 if c_idx == 0 else 0.0
-            vals = [rest_val]
-            base = b_idx * 4 + c_idx
-            stride = n_bones * 4
-            for t in range(frame_count):
-                vals.append(float(raw[t * stride + base]))
-            _write_curve_keys(action, pbone, "rotation_quaternion", c_idx, frames_with_rest, vals)
-
-    hips_pbone = armature_obj.pose.bones[hips_bone_name]
-    for c_idx in range(3):
-        vals = [0.0]
-        for t in range(frame_count):
-            vals.append(float(raw[q_count + t * 3 + c_idx]))
-        _write_curve_keys(action, hips_pbone, "location", c_idx, frames_with_rest, vals)
+    # Frame -1 holds the rest pose; the clip sits on frames 0..N-1.
+    _write_keys(armature_obj, action, animated_bones, hips_bone_name, raw, frame_count, first_frame=0, rest_frame=-1)
 
     fps_int, fps_base = _fps_to_blender(target_fps)
     scene.render.fps = fps_int

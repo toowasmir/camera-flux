@@ -149,7 +149,7 @@ The command line gives the interface two extras:
 | --- | --- |
 | `GET /api/state` | `{setup, video, trim, job}`. `setup` lists missing models: `{name, licence, url, size, optional}`. Asked twice a second while a job runs |
 | `PUT /api/video?name=` | Body is the file. Answer: `{id, name, width, height, fps, frames, duration}` |
-| `POST /api/start` | `{id, start, duration, handheld, refiner, focal_mm, accept_licences}`. Answer: the job |
+| `POST /api/start` | `{id, start, duration, camera, fill, refiner, focal_mm, ai, request, accept_licences}`, or with `queue: true` (see below). Answer: the job |
 | `POST /api/cancel` | Stops the child process and everything it started |
 | `POST /api/open` | `{"what": "folder"}` or `{"what": "blender"}` or `{"what": "character"}` |
 | `PUT /api/character?name=` | Body is a character file. Puts the motion of the last finished job on it in the background (`retarget.apply_to_character`). Answer at once: the job with `character` = `{state: running/done/failed, name, file, error, warnings}`. The result `<character>_motion.fbx` is written beside the other results and listed in `files` with `character: true` |
@@ -228,7 +228,9 @@ generated motion, reached with two-bone IK (`camera_flux/leg_ik.py`, shared with
 reach a contact that was given for its hand. Where the upper body was not seen either, the whole body is generated.
 
 Eight variants are made and the best-scored one is taken, unless it is more than 5 points below the input: the input in a hidden
-span is a guess too. With legs covered on purpose (11 spans in 5 clips) the mean leg error fell from 19.8 to 16.5 cm.
+span is a guess too. With legs covered on purpose (13 spans in 6 clips) the mean leg error was 18.1 cm for the input, 20.4 cm for the
+chosen variant and 18.2 cm for the best of the variants: filling gives believable steps, not a better measurement. An earlier, smaller test (11 spans in 5 clips)
+had shown a gain. So every version is kept and can be chosen later.
 
 ## Quality score
 
@@ -278,3 +280,116 @@ so that an answer only ever counts for the pictures it belongs to), `understood`
 The plan is saved before `anchor` runs, because `anchor` drops contacts and adds notes.
 The window server is split into `server` (routes), `_system` (processes), `_files`, `_ai` and `_character`.
 `models.ensure_weights(..., fill=)` leaves out Kimodo with `--no-fill`.
+
+## Likeness to the video
+
+`PoseResult.evidence` keeps what the picture showed: 2D keypoints and the path of the real camera. With a still camera that path is
+the exported camera on every frame.
+
+```python
+# camera_flux/likeness.py  (no torch, no GPU)
+@dataclass
+class Likeness: total: float; error: np.ndarray; coverage: float; worst: list[tuple[int, int]]
+    # total 0-100; error (T,) in percent of the actor's height, NaN where too little was seen;
+    # coverage: share of the joint-frames that were seen; worst: clip frames that leave the video most, end exclusive
+def project(motion: Motion, evidence: Evidence, intrinsics: np.ndarray) -> np.ndarray      # (T, J, 2) clip pixels
+def measure(motion: Motion, evidence: Evidence, intrinsics: np.ndarray, span=None) -> Likeness
+```
+
+Joints that were not seen do not count, and the result says how much was seen. A high score is no proof of depth: one camera cannot see it.
+
+## Correcting itself
+
+```python
+# camera_flux/refine/
+@dataclass
+class RefineResult: motion: Motion; before: Likeness; after: Likeness; rounds: int
+def refine(motion: Motion, evidence: Evidence, intrinsics: np.ndarray, *, rounds: int = 4) -> RefineResult
+```
+
+It runs before the filling. Each round compares the motion with the evidence, finds where it leaves the video, corrects root and joints there,
+keeps planted feet still and on the floor, and looks again. A round is kept only when the likeness rises and
+`quality.measure` does not get worse by more than one point; otherwise the motion of the round before stays. A stretch that clearly
+leaves the video more than before goes back to the input. What was seen wins over the floor: unseen feet never lift a seen body. Where nothing
+was seen for more than about half a second nothing is corrected; shorter gaps take the correction of their neighbours, so a very fast turn inside such a gap can get
+some centimetres worse. Bone lengths, fingers and the timeline are never changed.
+
+## Projects: versions, making a part again, edits
+
+Every run leaves a hidden folder `.project` in its output folder, so that a result can be changed later without reading the video again.
+
+```python
+# camera_flux/fill/__init__.py
+@dataclass
+class Version: rotations: np.ndarray; root_positions: np.ndarray; score: float; kind: Literal["read", "ai"]; seed: int  # frames of the span only
+@dataclass
+class SpanVersions: start: int; end: int; versions: list[Version]; chosen: int   # versions[0] is always the motion as it was read
+def make_versions(motion, confidence, weights_dir, *, spans=None, whole_body=False, contacts=(), seed=0, variants=8, keep=4) -> list[SpanVersions]
+    # spans None: the hidden ones. Given: these clip frames are made again, also where the legs were seen.
+    # keep: the best AI versions that also differ visibly from each other.
+def fill_hidden(...)  # unchanged for its callers; built on make_versions
+
+# camera_flux/project.py
+class Project: folder; clip facts; pose: PoseResult (after refine); layers: list[SpanVersions]; edits: list[Edit]
+    def motion(self) -> Motion      # pose.motion with the chosen version of every layer
+    def edited(self) -> Motion | None
+    def save(self) / load(folder)   # atomic, checked, "format": 1; a damaged or newer file is a CameraFluxError
+def redo(project, start, end, weights_dir, *, whole_body=False, seed=None) -> SpanVersions
+def export(project, blender: Path | None) -> list[Path]   # motion.*, motion_edited.*, preview.json
+```
+
+- Layers never overlap. A part made again that touches a layer is widened to cover it and replaces it.
+- Command: `python -m camera_flux.project <output folder> show | choose LAYER VERSION | redo START END [--whole-body] | edits FILE | export`,
+  times in seconds, with `--progress-json` like the main program.
+- The files hold numbers and settings only: no picture, no absolute path, no key. Loading never runs code (`allow_pickle=False`).
+
+### The pipeline and the window
+
+`main.py` runs refine (`--no-refine` leaves it out), then `make_versions` (not with `--no-fill`), and saves the project before the matte starts.
+A failure in refine, versions or project is a warning, never the end of the run. `done` gains `likeness` (`{total, coverage}` or null).
+`main.py` also takes several videos; they run one after the other, each into its own folder, and one failure does not stop the rest.
+`-o` is then the parent folder. With `--progress-json` every line gains `"video": n` when there is more than one. `--ai` works with one video only.
+
+| Request | Meaning |
+| --- | --- |
+| `GET /api/results` | Finished results directly inside `output/`, newest first: `[{id, name, created, frames, fps, seconds, editable}]`. `id` is the folder name and is only accepted if it is in this list. `editable`: has a readable `.project` |
+| `POST /api/result` | `{id}` opens an older result as if it had just finished: answer is the job |
+| `GET /api/project` | Of the current result: `{fps, frames, layers: [{start, end, chosen, versions: [{kind, score}]}], edits, likeness: {total, coverage, error, worst}, quality}` in frames; `error` has at most 600 values, null where nothing was seen. 404 if it has no project |
+| `POST /api/project/choose` | `{layer, version}` |
+| `POST /api/project/redo` | `{start, end, whole_body}` in frames |
+| `POST /api/project/edits` | `{edits: [...]}`, the whole list, frames of the motion before the changes, in the form of `plan.json`; an empty list removes the changes |
+| `GET /api/edited.json` | The edited motion in the form of `preview.json`; 404 without changes |
+| `POST /api/queue/remove` | `{id}` takes a waiting video out |
+
+- The three changes run `python -m camera_flux.project` as a child process. They are a job with `kind: "change"` (a normal run has `kind: "make"`), can be cancelled, and leave the
+  old result untouched when they fail. After `done` the page loads the preview and the project again. The key "revision" in the job rises with every change.
+- `POST /api/start` while a job runs puts the video in the queue (`state.queue = [{id, name}]`, at most 50) with its own settings. The next one starts when a job has ended in any way
+  except Cancel, which also stops the queue from going on until the user starts it (`POST /api/start` with `{"resume": true}`). Finished ones are found in the results. A queued
+  video cannot use an AI, because nobody may be there to agree. Licences must have been accepted before.
+- `project.export` also writes `.preview/edited.json` while there are changes.
+- `created` is in seconds since 1970. A `change` job carries the fields of the result it belongs to (frames, files, warnings, quality, ...) in every state, also after
+  a failure or Cancel, and `GET /api/project` and the preview then still give the old result. `state.video` belongs to the current job; it is null for an opened older result.
+- `state.queue_failed = [{name, error}]`: queued videos that failed since the user last started something, so that the page can tell.
+- `PUT /api/video` works while a job runs and does not disturb it.
+- `POST /api/start` with `{"queue": true, id, start, duration}` only ever waits in the queue: it takes all other settings from the last normal start, never uses an AI, and does not
+  start a queue that Cancel has stopped. If nothing runs and the queue is not stopped, its turn comes at once. Only a start without `queue`, or `resume`, is a start by the user.
+- A waiting video starts only after the page had the chance to see how the job before it ended: its end stays in `state.last = {kind, state, error, name}` until the user starts something.
+- New static files: `studio.js` (changing a result), `library.js` (earlier results and the queue).
+
+## Installing, updating and the program window
+
+- `install.bat` (double click, no administrator, no Git, no Python needed): checks Windows, GPU, driver and disk, fetches a pinned `uv` into `.tools/`
+  (SHA-256 checked), makes `.venv`, installs the pinned requirements, runs `scripts/check_env.py`, and offers a desktop shortcut.
+  It can be started again after a stop, and never touches anything outside the project folder, except uv's Python and cache and the shortcut.
+- `update.bat` brings a newer version only when the user starts it. Nothing looks for updates by itself.
+  The download is trusted because it comes from GitHub over HTTPS: there is no signature. Program files that the user changed
+  are copied to `kept-changes/` first (`scripts/shipped.txt` holds the hashes of the shipped files; written with
+  `scripts/update.ps1 -WriteManifest`). An update that was stopped half way is taken back by the next start of any `.bat` file.
+- The window is a program window of its own (pywebview with the WebView2 that Windows 11 has), with name and icon. If that does not
+  start, the Edge application window or the default browser is used, as before. The server and its rules stay the same.
+
+## Blender add-on
+
+`blender/addon/camera_flux/` (packed as a zip by `scripts/build_addon.py`) works without the camera-flux environment for finished results: import a result folder (skeleton, camera,
+the video behind it, the mask), and put the motion on the selected armature with the code of `blender/retarget.py`. With the path of a camera-flux folder in its
+settings it can also start `main.py` for a video in the background and import the result. It never blocks Blender and sends nothing.

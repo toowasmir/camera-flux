@@ -134,7 +134,10 @@ def compose(motion: Motion, full: Motion, variant_rotations: np.ndarray, variant
             rigid = foot[t] @ world_full[t, ankle].T
             sole = min(target[1] + (rigid @ (at_full[t, j] - at_full[t, ankle]))[1]
                        - (motion.rest_positions[j, 1] - floor) for j in soles)
-            target[1] += keep[t] * max(-sole, 0.0)
+            # near the borders of the span, a sole that the input already had under the floor may stay there,
+            # or the lift would start at once and the knee would jump
+            under = max(-min(at_old[t, j, 1] - (motion.rest_positions[j, 1] - floor) for j in soles), 0.0)
+            target[1] += keep[t] * max(-sole - (1 - edge[t]) * under, 0.0)
             distance = np.linalg.norm(target - origin)
             # a reach that the input already had is never shortened
             length = upper + lower

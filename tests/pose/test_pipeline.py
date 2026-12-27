@@ -300,6 +300,20 @@ def test_full_pipeline_mocked_static_and_turning_camera(
     assert np.allclose(cam_r[1], mean_true[1], atol=1e-2)
     assert result.camera.position[2] < -2.0
 
+    # 6. Evidence: the keypoints and the real camera, on the clip timeline.
+    evidence = result.evidence
+    assert np.allclose(evidence.keypoints[:, :, 2], result.confidence)
+    if camera_mode == "static":
+        assert np.allclose(evidence.camera_rotations, result.camera.rotation)
+        assert np.allclose(evidence.camera_positions, result.camera.position)
+    else:
+        turned = evidence.camera_rotations[0].T @ evidence.camera_rotations[-1]
+        assert np.isclose(np.degrees(Rotation.from_matrix(turned).magnitude()), 25.0, atol=1.0)
+        # The root is where the real camera saw it.
+        seen = np.einsum("tji,tj->ti", evidence.camera_rotations,
+                         result.motion.root_positions - evidence.camera_positions)
+        assert np.allclose(seen, resample_positions(transl_cam_np, sample_pos), atol=0.05)
+
 
 def test_run_anchored_contact_anchors_drift_and_runs_ccd():
     fps = 30.0

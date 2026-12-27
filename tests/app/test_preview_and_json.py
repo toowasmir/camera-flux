@@ -150,7 +150,7 @@ def test_progress_json_stdout_stays_pure_json_even_with_native_noise() -> None:
     events = [json.loads(ln) for ln in lines]
     assert events[0] == {"event": "stage", "stage": 1}
     assert events[1] == {"event": "warning", "text": "Türkçe şğİ"}
-    assert events[2] == {"event": "done", "files": [], "frames": 3}
+    assert events[2] == {"event": "done", "files": [], "frames": 3, "likeness": None}
     assert all(ord(c) < 128 for ln in lines for c in ln)
     assert "noisy python print" in proc.stderr
     assert "noisy native fd1 bytes" in proc.stderr

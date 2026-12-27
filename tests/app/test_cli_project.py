@@ -1,0 +1,254 @@
+"""Refine, versions, the project file, likeness and several videos in camera_flux.cli (stand-ins only)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from camera_flux import cli
+from camera_flux import fill as real_fill
+from camera_flux import project as real_project
+from camera_flux.export import write_bvh
+from camera_flux.quality import read_bvh
+from camera_flux.types import ActorTrack, CameraFluxError, Clip, Evidence, Motion, PoseResult
+
+from tests.app.test_cli import _install_standins, _make_pose_result
+
+
+def _make_motion() -> Motion:
+    names = np.array(["Hips", "Spine1", "Head", "LeftLeg", "LeftFoot", "RightLeg", "RightFoot"])
+    rest = np.array([[0, 1, 0], [0, 1.3, 0], [0, 1.6, 0], [0.1, 0.9, 0], [0.1, 0.05, 0],
+                     [-0.1, 0.9, 0], [-0.1, 0.05, 0]], dtype=float)
+    identity = np.tile(np.eye(3), (len(names), 1, 1))
+    return Motion(24.0, names, np.array([-1, 0, 1, 0, 3, 0, 5]), rest, identity,
+                  np.tile(identity, (8, 1, 1, 1)), np.tile([0.0, 1.0, 0.0], (8, 1)))
+
+
+def _module(monkeypatch, name: str, **attrs) -> None:
+    import camera_flux
+
+    mod = types.ModuleType(f"camera_flux.{name}")
+    mod.__dict__.update(attrs)
+    monkeypatch.setitem(sys.modules, f"camera_flux.{name}", mod)
+    monkeypatch.setattr(camera_flux, name, mod, raising=False)
+
+
+@pytest.fixture
+def run(monkeypatch, tmp_path):
+    calls: list[tuple[str, dict[str, Any]]] = []
+    log: dict[str, list] = {"refine": [], "likeness": []}
+    _install_standins(monkeypatch, calls=calls, frames=4)
+
+    def evidence():
+        return Evidence(np.zeros((4, 1, 3)), np.tile(np.eye(3), (4, 1, 1)), np.zeros((4, 3)))
+
+    def estimate_motion(clip, work_dir, weights_dir, *, camera_mode="static", focal_px=None):
+        result = _make_pose_result(frames=4)
+        result.evidence = evidence()
+        return result
+
+    monkeypatch.setattr(sys.modules["camera_flux.pose"], "estimate_motion", estimate_motion)
+
+    def refine(motion, seen, intrinsics):
+        log["refine"].append(intrinsics)
+        motion = type(motion)(**{**motion.__dict__, "root_positions": motion.root_positions + 1.0})
+        return types.SimpleNamespace(motion=motion, rounds=2)
+
+    def measure(motion, seen, intrinsics):
+        log["likeness"].append(motion.root_positions.copy())
+        return types.SimpleNamespace(total=81.44, coverage=0.7391)
+
+    _module(monkeypatch, "refine", refine=refine)
+    _module(monkeypatch, "likeness", measure=measure)
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    out = tmp_path / "out"
+
+    def go(*args: str) -> int:
+        return cli.main([str(video), "-o", str(out), *args])
+
+    go.out, go.calls, go.log, go.tmp = out, calls, log, tmp_path
+    return go
+
+
+def _saved() -> list:
+    return sys.modules["camera_flux.project"].saved
+
+
+def _events(capsys) -> list[dict]:
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+
+
+def test_refined_motion_is_written_saved_and_compared(run, capsys):
+    assert run() == 0
+    written = next(data["motion"] for name, data in run.calls if name == "write_bvh")
+    assert written.root_positions[0].tolist() == [1.0, 1.0, 1.0]
+    assert run.log["refine"][0][0, 0] == 1000.0
+    assert _saved()[-1]["pose"].motion.root_positions[0, 0] == 1.0  # the project holds the refined pose
+    assert run.log["likeness"][0][0, 0] == 1.0
+    assert (run.out / ".project").is_dir()
+    text = capsys.readouterr().out
+    line = next(x for x in text.splitlines() if x.startswith("Likeness to the video:"))
+    assert "81.4 of 100" in line and "74%" in line and line.endswith(".")
+    assert sum(x.startswith("Motion quality:") for x in text.splitlines()) == 1
+
+
+def test_no_refine(run):
+    assert run("--no-refine") == 0
+    assert run.log["refine"] == []
+    assert _saved()[-1]["pose"].motion.root_positions[0, 0] == 0.0
+
+
+def test_done_carries_likeness(run, capsys):
+    assert run("--progress-json") == 0
+    assert _events(capsys)[-1]["likeness"] == {"total": 81.4, "coverage": 0.739}
+
+
+def test_project_is_saved_before_the_matte(run, monkeypatch):
+    def broken(*args, **kwargs):
+        raise CameraFluxError("matte broke")
+
+    monkeypatch.setattr(sys.modules["camera_flux.matte"], "extract_matte", broken)
+    assert run() == 1
+    assert _saved() and (run.out / ".project").is_dir()
+
+
+@pytest.mark.parametrize("module,name", [("refine", "refine"), ("fill", "make_versions"), ("project", "create")])
+def test_a_failure_in_the_new_steps_is_only_a_warning(run, monkeypatch, capsys, module, name):
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sys.modules[f"camera_flux.{module}"], name, broken)
+    (run.out / ".project").mkdir(parents=True)  # from an earlier run
+    assert run() == 0
+    assert "boom" in capsys.readouterr().out
+    for file in ("motion.bvh", "mask.mp4"):
+        assert (run.out / file).is_file()
+    if module == "project":
+        assert not (run.out / ".project").exists()  # an old project must not belong to the new files
+
+
+def test_likeness_failure_gives_null(run, monkeypatch, capsys):
+    monkeypatch.setattr(sys.modules["camera_flux.likeness"], "measure", lambda *a: 1 / 0)
+    assert run("--progress-json") == 0
+    assert _events(capsys)[-1]["likeness"] is None
+
+
+def test_plan_edits_are_saved_in_the_project_and_previewed(run, monkeypatch, tmp_path):
+    edit = types.SimpleNamespace(kind="mirror")
+    plan = types.SimpleNamespace(summary="s", contacts=[], edits=[edit], notes=[])
+    _module(
+        monkeypatch,
+        "understand",
+        plan_from_dict=lambda data, frames: plan,
+        plan_to_dict=lambda p: {},
+        anchor=lambda p, m: [],
+    )
+    _module(monkeypatch, "edit", apply_edits=lambda motion, edits, weights: motion)
+    written: list[str] = []
+    _module(
+        monkeypatch,
+        "preview",
+        write_preview_json=lambda motion, camera, clip, path: written.append(path.name),
+        PreviewVideoWriter=lambda *a: (_ for _ in ()).throw(RuntimeError("no video")),
+    )
+    (tmp_path / "plan.json").write_text("{}", encoding="utf-8")
+    assert run("--plan", str(tmp_path / "plan.json"), "--preview") == 0
+    assert _saved()[-1]["edits"] == [edit]
+    assert written == ["preview.json", "edited.json"]
+
+
+def _videos(tmp_path: Path) -> list[str]:
+    paths = [tmp_path / "a" / "take.mp4", tmp_path / "b" / "take.mp4", tmp_path / "other.mp4"]
+    for path in paths:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"fake")
+    return [str(p) for p in paths]
+
+
+def test_several_videos_each_get_a_folder_and_one_failure_does_not_stop(run, capsys):
+    videos = _videos(run.tmp)
+    videos.insert(1, str(run.tmp / "missing.mp4"))
+    assert cli.main([*videos, "-o", str(run.out), "--progress-json"]) == 1
+    for folder in ("take", "take (2)", "other"):
+        assert (run.out / folder / "motion.bvh").is_file()
+    events = _events(capsys)
+    assert all("video" in e for e in events)
+    assert [e["video"] for e in events if e["event"] == "done"] == [1, 3, 4]
+    assert [e["video"] for e in events if e["event"] == "error"] == [2]
+
+
+def test_several_videos_go_to_output_by_default(run, monkeypatch):
+    monkeypatch.chdir(run.tmp)
+    assert cli.main(_videos(run.tmp)) == 0
+    assert (run.tmp / "output" / "take (2)" / "motion.bvh").is_file()
+
+
+def test_one_video_has_no_video_number(run, capsys):
+    assert run("--progress-json") == 0
+    assert not any("video" in e for e in _events(capsys))
+
+
+def test_several_videos_with_ai_are_refused_before_any_work(run, capsys):
+    assert cli.main([*_videos(run.tmp), "--ai", "openai"]) == 1
+    assert "one video" in capsys.readouterr().err
+    assert run.calls == []
+
+
+def test_cancel_stops_the_remaining_videos(run, monkeypatch):
+    def cancelled(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys.modules["camera_flux.pose"], "estimate_motion", cancelled)
+    assert cli.main([*_videos(run.tmp), "-o", str(run.out)]) == 130
+    assert not (run.out / "other").exists()
+
+
+def test_the_project_gets_the_start_time_and_what_the_ai_said(run):
+    assert run("--start", "2.5") == 0
+    assert _saved()[-1]["start"] == 2.5 and _saved()[-1]["contacts"] == () and _saved()[-1]["summary"] == ""
+
+
+def test_a_missing_refine_module_is_no_warning(run, monkeypatch, capsys):
+    import camera_flux
+
+    monkeypatch.delattr(camera_flux, "refine", raising=False)
+    monkeypatch.setitem(sys.modules, "camera_flux.refine", None)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name, *a: None)
+    assert run() == 0
+    assert "Warning" not in capsys.readouterr().out
+
+
+def test_the_real_project_of_a_run_holds_what_was_written(run, monkeypatch):
+    import camera_flux
+
+    for name, module in (("project", real_project), ("fill", real_fill)):
+        monkeypatch.setitem(sys.modules, f"camera_flux.{name}", module)
+        monkeypatch.setattr(camera_flux, name, module, raising=False)
+    monkeypatch.setattr(real_fill, "make_versions", lambda *a, **kw: [])
+    motion = _make_motion()
+    frames = len(motion.rotations)
+
+    def estimate_motion(clip, work_dir, weights_dir, **options):
+        result = _make_pose_result(frames=frames)
+        result.motion, result.confidence = motion, None
+        return PoseResult(motion, ActorTrack(np.tile([1.0, 1, 9, 9], (frames, 1)), np.ones(frames, bool)),
+                          result.camera, None, None)
+
+    def prepare_video(source, work_dir, **options):
+        return Clip(work_dir / "work.avi", 640, 360, 24.0, frames, source, 640, 360)
+
+    monkeypatch.setattr(sys.modules["camera_flux.pose"], "estimate_motion", estimate_motion)
+    monkeypatch.setattr(sys.modules["camera_flux.video"], "prepare_video", prepare_video)
+    monkeypatch.setattr(sys.modules["camera_flux.export"], "write_bvh", write_bvh)
+    assert run("--no-refine") == 0
+    loaded = real_project.Project.load(run.out)
+    assert loaded.name == "clip.mp4" and loaded.start == 0.0 and not loaded.stale
+    assert np.allclose(read_bvh(run.out / "motion.bvh").root_positions, loaded.motion().root_positions, atol=1e-3)
