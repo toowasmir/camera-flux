@@ -19,7 +19,7 @@ from camera_flux.edit import Mirror, Speed, Trim
 from camera_flux.fill import Contact, make_versions
 from camera_flux.project import Project, choose, create, export, likeness_detail, main, redo, set_edits, summarize
 from camera_flux.types import (ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult,
-                               default_intrinsics)
+                               Scene, SceneContact, Surface, default_intrinsics)
 from tests.fill.test_fill import NAMES, PARENTS, REST
 
 FPS, FRAMES = 30.0, 120
@@ -126,6 +126,147 @@ def test_a_moved_folder_still_loads_and_holds_no_path(saved, tmp_path):
         assert part not in text and part.encode() not in numbers and part.encode("utf-32-le") not in numbers
     shutil.copytree(tmp_path / ".project", tmp_path / "moved" / ".project")
     same(saved, Project.load(tmp_path / "moved"))
+
+
+def _moving_camera(frames: int = FRAMES) -> tuple[np.ndarray, np.ndarray]:
+    angle = np.linspace(0.0, 0.5, frames)
+    c, s = np.cos(angle), np.sin(angle)
+    rotations = np.zeros((frames, 3, 3), dtype=np.float64)
+    rotations[:, 0, 0] = c
+    rotations[:, 0, 2] = s
+    rotations[:, 1, 1] = 1.0
+    rotations[:, 2, 0] = -s
+    rotations[:, 2, 2] = c
+    positions = np.stack([0.1 * np.sin(angle), np.full(frames, 1.2), 3.0 + 0.4 * angle], axis=-1)
+    return rotations, positions
+
+
+def _scene() -> Scene:
+    floor = Surface("floor", "floor", np.array([0.0, -0.025, 0.0]), np.array([0.0, 1.0, 0.0]),
+                    np.array([4.0, 0.05, 4.0]), np.eye(3), 1.0)
+    fence = Surface("fence_1", "fence", np.array([0.0, 0.55, 1.0]), np.array([0.0, 1.0, 0.0]),
+                    np.array([1.8, 1.1, 0.12]), np.eye(3), 0.85)
+    contact = SceneContact("RightHand", 10, 20, "fence_1", np.array([0.0, 1.1, 1.0]),
+                           np.array([0.0, 1.0, 0.0]), "auto")
+    return Scene([floor, fence], [contact])
+
+
+def _moving_pose() -> PoseResult:
+    pose = pose_result()
+    rotations, positions = _moving_camera()
+    camera = Camera(pose.camera.intrinsics, rotations[0], positions[0], rotations=rotations, positions=positions)
+    return PoseResult(pose.motion, pose.track, camera, pose.confidence, pose.evidence)
+
+
+def test_moving_camera_is_saved_and_loaded(tmp_path):
+    pose = _moving_pose()
+    rotations, positions = _moving_camera()
+    clip = Clip(tmp_path / "work.avi", 640, 360, FPS, FRAMES, tmp_path / "v.mp4", 640, 360)
+    project = create(tmp_path, clip, pose)
+    assert project.pose.camera.is_moving
+    project.save()
+    loaded = Project.load(tmp_path)
+    assert loaded.pose.camera.is_moving
+    np.testing.assert_allclose(loaded.pose.camera.rotations, rotations)
+    np.testing.assert_allclose(loaded.pose.camera.positions, positions)
+    np.testing.assert_allclose(loaded.pose.camera.rotation, rotations[0])
+    np.testing.assert_allclose(loaded.pose.camera.position, positions[0])
+    assert loaded.scene is None
+    assert "scene" not in json.loads(settings(tmp_path).read_text(encoding="utf-8"))
+
+
+def test_scene_is_saved_and_loaded(tmp_path):
+    scene = _scene()
+    project = make(tmp_path, scene=scene)
+    project.save()
+    loaded = Project.load(tmp_path)
+    assert loaded.scene is not None
+    assert [s.id for s in loaded.scene.surfaces] == ["floor", "fence_1"]
+    fence = loaded.scene.surface("fence_1")
+    np.testing.assert_allclose(fence.center, scene.surface("fence_1").center)
+    np.testing.assert_allclose(fence.size, scene.surface("fence_1").size)
+    assert [(c.joint, c.start, c.end, c.surface_id, c.source) for c in loaded.scene.contacts] == [
+        ("RightHand", 10, 20, "fence_1", "auto")]
+    np.testing.assert_allclose(loaded.scene.contacts[0].point, [0.0, 1.1, 1.0])
+    assert "scene" in json.loads(settings(tmp_path).read_text(encoding="utf-8"))
+
+
+def test_format_1_project_without_scene_or_moving_camera_still_loads(saved, tmp_path):
+    data = json.loads(settings(tmp_path).read_text(encoding="utf-8"))
+    assert "scene" not in data
+    with zipfile.ZipFile(next((tmp_path / ".project").glob("*.npz"))) as archive:
+        names = archive.namelist()
+    assert "camera.rotations.npy" not in names and "camera.positions.npy" not in names
+    loaded = Project.load(tmp_path)
+    assert loaded.scene is None and not loaded.pose.camera.is_moving
+    same(saved, loaded)
+
+
+def test_rescore_uses_the_project_scene(monkeypatch, tmp_path):
+    calls = []
+    real = project_module.quality.measure
+
+    def spy(motion, *args, **kwargs):
+        calls.append(kwargs.get("scene"))
+        return real(motion, *args, **kwargs)
+
+    monkeypatch.setattr(project_module.quality, "measure", spy)
+    scene = _scene()
+    project = make(tmp_path, scene=scene)
+    assert calls and calls[-1] is scene
+    choose(project, 0, 0)
+    assert calls[-1] is scene
+
+
+def test_export_writes_scene_json_and_preview_scene(tmp_path):
+    project = make(tmp_path, scene=_scene())
+    with_preview(tmp_path)
+    written = export(project, None)
+    scene_path = tmp_path / "scene.json"
+    assert scene_path in written and scene_path.is_file()
+    written_scene = json.loads(scene_path.read_text(encoding="utf-8"))
+    assert [s["id"] for s in written_scene["surfaces"]] == ["floor", "fence_1"]
+    preview = json.loads((tmp_path / ".preview" / "preview.json").read_text(encoding="utf-8"))
+    assert [s["id"] for s in preview["scene"]] == ["floor", "fence_1"]
+    assert set(preview["scene"][0]) == {"id", "kind", "center", "size", "rotation"}
+    # A stale scene.json is written again; a matching one is left untouched.
+    scene_path.write_text("{}", encoding="utf-8")
+    assert scene_path in export(project, None)
+    assert scene_path not in export(project, None)
+
+
+@pytest.mark.parametrize("edit", [Trim(0, 60), Speed(2.0)])
+def test_export_edited_moving_camera_uses_a_static_camera(tmp_path, monkeypatch, edit):
+    pose = _moving_pose()
+    clip = Clip(tmp_path / "work.avi", 640, 360, FPS, FRAMES, tmp_path / "v.mp4", 640, 360)
+    project = create(tmp_path, clip, pose, edits=[edit])
+    assert len(project.edited().rotations) != FRAMES
+    seen = []
+
+    def fake_write_fbx(motion, camera, path, blender):
+        seen.append((motion, camera))
+        Path(path).write_bytes(b"fbx")
+
+    monkeypatch.setattr(camera_flux.export, "write_fbx", fake_write_fbx)
+    export(project, Path("blender"))
+    by_frames = {len(motion.rotations): (motion, camera) for motion, camera in seen}
+    assert by_frames[FRAMES][1].is_moving
+    edited_motion, edited_camera = next((m, c) for n, (m, c) in by_frames.items() if n != FRAMES)
+    assert not edited_camera.is_moving
+    assert edited_camera.rotations is None and edited_camera.positions is None
+    np.testing.assert_allclose(edited_camera.rotation, pose.camera.rotation)
+    np.testing.assert_allclose(edited_camera.position, pose.camera.position)
+
+
+def test_export_removes_stale_scene_json_without_a_scene(tmp_path):
+    project = make(tmp_path, scene=_scene())
+    export(project, None)
+    scene_path = tmp_path / "scene.json"
+    assert scene_path.is_file()
+    project.scene = None
+    written = export(project, None)
+    assert not scene_path.exists()
+    assert scene_path not in written
 
 
 def test_motion_takes_the_chosen_versions(saved):

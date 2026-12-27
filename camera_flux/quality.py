@@ -21,7 +21,7 @@ import numpy as np
 from scipy.ndimage import minimum_filter1d
 from scipy.spatial.transform import Rotation
 
-from camera_flux.types import CameraFluxError, Motion, joint_positions
+from camera_flux.types import CameraFluxError, Motion, Scene, joint_positions
 
 _SIDES = ("Left", "Right")
 _LIMBS = tuple(side + part for side in _SIDES for part in ("Leg", "Shin", "Foot", "Arm", "ForeArm"))
@@ -43,7 +43,30 @@ def _penalty(value: float, free: float, per_point: float, most: float) -> float:
     return float(np.clip((value - free) / per_point, 0.0, most))
 
 
-def measure(motion: Motion, span: tuple[int, int] | None = None) -> Quality:
+def _scene_support(scene: Scene, frames: int) -> np.ndarray:
+    """(2, frames) height of the support surface under each foot; 0 is the floor."""
+    surfaces = {s.id: s for s in scene.surfaces}
+    support = np.zeros((2, frames))
+    for contact in scene.contacts:
+        if contact.joint not in ("LeftFoot", "RightFoot"):
+            continue
+        surface = surfaces.get(contact.surface_id)
+        if surface is None or surface.kind == "floor":
+            continue
+        upward = contact.normal[1] >= 0.7 or surface.normal[1] >= 0.7
+        if surface.kind not in ("step", "wall") and not upward:
+            continue
+        height = max(0.0, float(contact.point[1]))
+        start = max(0, int(contact.start))
+        end = min(frames, int(contact.end))
+        if end <= start:
+            continue
+        side = 0 if contact.joint == "LeftFoot" else 1
+        support[side, start:end] = np.maximum(support[side, start:end], height)
+    return support
+
+
+def measure(motion: Motion, span: tuple[int, int] | None = None, *, scene: Scene | None = None) -> Quality:
     """Measures the whole motion, or the frames ``span`` (end exclusive) of it."""
     names = [str(n) for n in motion.joint_names]
     positions = joint_positions(motion)
@@ -59,8 +82,15 @@ def measure(motion: Motion, span: tuple[int, int] | None = None) -> Quality:
         # height of the sole: each joint less its height above the floor in the T-pose
         heights.append((positions[:, feet, 1] - (motion.rest_positions[feet, 1] - floor)).min(1))
         grounds.append(positions[:, feet[min(1, len(feet) - 1)]][:, [0, 2]])
-    heights = np.stack(heights, 1)
-    low = heights.min(1)
+    raw_heights = np.stack(heights, 1)
+    raw_low = raw_heights.min(1)
+    if scene is not None:
+        # a foot resting on a step, ledge or wall is measured against that surface, not y = 0
+        support_height = _scene_support(scene, frames)
+        heights = raw_heights - support_height.T
+        low = heights.min(1)
+    else:
+        heights, low = raw_heights, raw_low
     support = minimum_filter1d(low, int(round(fps)) | 1, mode="nearest")
 
     def inside(values: np.ndarray, offset: int) -> np.ndarray:
@@ -72,7 +102,7 @@ def measure(motion: Motion, span: tuple[int, int] | None = None) -> Quality:
         return float(np.percentile(values, 95)) if values.size else 0.0
 
     floating = float(np.maximum(support[start:end], 0).mean() * 100)
-    sinking = float(np.maximum(-low[start:end], 0).mean() * 100)
+    sinking = float(np.maximum(-raw_low[start:end], 0).mean() * 100)
 
     slide = 0.0
     if frames > 1:

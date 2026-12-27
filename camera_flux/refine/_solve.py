@@ -6,9 +6,10 @@ from dataclasses import replace
 
 import numpy as np
 
-from camera_flux.types import Evidence, Motion, joint_positions
+from camera_flux.types import Evidence, Motion, Scene, joint_positions
 
-from ._feet import BRIDGE_S, SEEN, _bridge, _contacts, _foot_seen, _gate
+from ._feet import (BRIDGE_S, SEEN, _blocked_feet, _bridge, _contact_gate, _contacts, _foot_seen, _gate,
+                    _scene_targets, _side_of)
 
 MIN_SEEN_JOINTS = 4  # fewer in a frame: nothing was seen there
 # a keypoint this far (metres) from where the rest of its frame says it should be pulls less, then not at all
@@ -36,6 +37,9 @@ JERK = 0.025  # third difference of the corrected joint positions
 STILL, FLOOR = 0.004, 0.01  # a planted foot
 UNDER = 0.004  # a foot below the floor
 DEEPER = 0.02  # an unseen foot going further below it
+CONTACT = 0.015  # a hand or foot held on a scene surface
+CONTACT_PEN = 0.005  # going behind the plane of that surface
+CONTACT_PEN_WEIGHT = 2.0
 
 
 def _seen(motion: Motion, evidence: Evidence) -> np.ndarray:
@@ -45,8 +49,26 @@ def _seen(motion: Motion, evidence: Evidence) -> np.ndarray:
     return seen & (seen.sum(1) >= MIN_SEEN_JOINTS)[:, None]
 
 
+def _filter_contacts(contacts: list[tuple[int, np.ndarray]], names: list[str],
+                     blocked: dict[str, np.ndarray]) -> list[tuple[int, np.ndarray]]:
+    """Remove floor-contact frames where that foot rests on a non-floor scene surface."""
+    out: list[tuple[int, np.ndarray]] = []
+    for joint, frames in contacts:
+        side = _side_of(names[joint])
+        if side not in blocked:
+            out.append((joint, frames))
+            continue
+        keep = frames[~blocked[side][frames]]
+        if not len(keep):
+            continue
+        for run in np.split(keep, np.flatnonzero(np.diff(keep) > 1) + 1):
+            if len(run):
+                out.append((joint, run))
+    return out
+
+
 def _fit(original: Motion, current: Motion, evidence: Evidence, intrinsics: np.ndarray, seen: np.ndarray,
-         strength: tuple) -> Motion:
+         strength: tuple, scene: Scene | None = None) -> Motion:
     """``original`` changed to fit the picture, starting from ``current``. Long clips go window by window."""
     names = [str(n) for n in original.joint_names]
     frames = len(original.rotations)
@@ -57,10 +79,31 @@ def _fit(original: Motion, current: Motion, evidence: Evidence, intrinsics: np.n
     root_gate = _gate(anything)
     turn_gate = np.stack([_gate(anything & _bridge(
         (confidence[:, [names.index(c) for c in _TURNS[names[j]]]] >= SEEN).all(1), gap)) for j in turns], 1)
+    scene_targets = _scene_targets(original, scene)
+    if scene_targets:
+        # a hand or foot held on a scene surface keeps its limb free even where keypoints flicker
+        arm_on = {"Left": np.zeros(frames, dtype=bool), "Right": np.zeros(frames, dtype=bool)}
+        leg_on = {"Left": np.zeros(frames, dtype=bool), "Right": np.zeros(frames, dtype=bool)}
+        for target in scene_targets:
+            if target.side:
+                (arm_on if target.hand else leg_on)[target.side][target.frames] = True
+        for by_side, suffix in ((arm_on, ("Shoulder", "Arm", "ForeArm")),
+                                (leg_on, ("Leg", "Shin", "Foot"))):
+            for side, on in by_side.items():
+                if not on.any():
+                    continue
+                smooth = _contact_gate(on)
+                allowed = tuple(side + part for part in suffix)
+                columns = [c for c, j in enumerate(turns) if names[j] in allowed]
+                if columns:
+                    turn_gate[:, columns] = np.maximum(turn_gate[:, columns], smooth[:, None])
     change = (np.swapaxes(original.rotations[:, turns], -1, -2) @ current.rotations[:, turns])
     start_turn = _log(change)
     start_root = current.root_positions - original.root_positions
     contacts = _contacts(current, joint_positions(current), evidence, intrinsics)
+    blocked = _blocked_feet(original, scene, frames)
+    if blocked is not None:
+        contacts = _filter_contacts(contacts, names, blocked)
     # the floor may only move feet that were seen: never the seen body for the sake of guessed legs
     floor_gate = {side: _gate(_foot_seen(original, evidence, side)) for side in ("Left", "Right")}
 
@@ -71,7 +114,8 @@ def _fit(original: Motion, current: Motion, evidence: Evidence, intrinsics: np.n
     while True:
         end = min(begin + WINDOW, frames)
         d_root, d_turn = _optimise(original, evidence, intrinsics, seen, turns, root_gate > 0, turn_gate > 0,
-                                   start_root, start_turn, contacts, floor_gate, slice(begin, end), strength)
+                                   start_root, start_turn, contacts, floor_gate, slice(begin, end), strength,
+                                   scene_targets)
         fade = np.ones(end - begin)
         ramp = np.arange(1, OVERLAP + 1) / (OVERLAP + 1)
         if begin:
@@ -108,7 +152,7 @@ def _exp_numpy(vectors: np.ndarray) -> np.ndarray:
 
 
 def _optimise(motion, evidence, intrinsics, seen, turns, root_free, turn_free, start_root, start_turn,
-              contacts, floor_gate, window: slice, strength: tuple):
+              contacts, floor_gate, window: slice, strength: tuple, scene_targets=()):
     """Gradient descent on the correction of the frames ``window``. Returns (root, turns) changes."""
     import torch
 
@@ -121,7 +165,9 @@ def _optimise(motion, evidence, intrinsics, seen, turns, root_free, turn_free, s
     parents = [int(p) for p in motion.parents]
     # only the joints that are compared or planted, and their parents
     needed = set()
-    for j in np.flatnonzero(seen.any(0)).tolist() + [j for j, _ in contacts] + turns + [j for j, n in enumerate(names) if n in _FEET]:
+    for j in (np.flatnonzero(seen.any(0)).tolist() + [j for j, _ in contacts]
+              + [target.joint for target in scene_targets] + turns
+              + [j for j, n in enumerate(names) if n in _FEET]):
         while j >= 0 and j not in needed:
             needed.add(j)
             j = parents[j]
@@ -204,6 +250,28 @@ def _optimise(motion, evidence, intrinsics, seen, turns, root_free, turn_free, s
     floor_y = tensor(floors[2])
     # only the lower of ankle and toe belongs on the floor: a heel may be up
     sole_is_toe = torch.tensor([names[chain[i]].endswith("ToeBase") for i in floors[1]], dtype=torch.bool)
+    # non-floor scene contacts: attach the joint to the surface point, stay still, stay outside the surface
+    st_frames, st_joints, st_targets, st_normals, st_plane = [], [], [], [], []
+    st_slide_frames, st_slide_joints = [], []
+    for entry in scene_targets:
+        inside = entry.frames[(entry.frames >= window.start) & (entry.frames < window.stop)]
+        for t in inside:
+            st_frames.append(t - window.start)
+            st_joints.append(at[entry.joint])
+            st_targets.append(entry.target)
+            st_normals.append(entry.normal)
+            st_plane.append(entry.plane_only)
+            last = entry.frames[-1]
+            if t + 1 <= last and t + 1 < window.stop:
+                st_slide_frames.append(t - window.start)
+                st_slide_joints.append(at[entry.joint])
+    scene_t = torch.tensor(st_frames, dtype=torch.long)
+    scene_j = torch.tensor(st_joints, dtype=torch.long)
+    scene_slide_t = torch.tensor(st_slide_frames, dtype=torch.long)
+    scene_slide_j = torch.tensor(st_slide_joints, dtype=torch.long)
+    scene_plane = torch.tensor(st_plane, dtype=torch.bool)
+    scene_target = tensor(np.asarray(st_targets, dtype=np.float64).reshape(-1, 3))
+    scene_normal = tensor(np.asarray(st_normals, dtype=np.float64).reshape(-1, 3))
 
     # knees bend with the foot going back, elbows with the hand going forward
     hinges = []
@@ -245,6 +313,16 @@ def _optimise(motion, evidence, intrinsics, seen, turns, root_free, turn_free, s
             height = positions[floor_t, floor_j, 1] - floor_y
             height = torch.where(sole_is_toe, height, height.clamp(max=0))
             loss = loss + plant * square(height, FLOOR)
+        if len(scene_t):
+            diff = positions[scene_t, scene_j] - scene_target
+            along = (diff * scene_normal).sum(-1)
+            attach = torch.where(scene_plane, along**2, (diff**2).sum(-1)) / CONTACT**2
+            loss = loss + plant * attach.sum()
+            into = torch.relu(-along)
+            loss = loss + CONTACT_PEN_WEIGHT * square(into, CONTACT_PEN)
+        if len(scene_slide_t):
+            loss = loss + plant * square(positions[scene_slide_t + 1, scene_slide_j] - positions[scene_slide_t, scene_slide_j],
+                                         STILL)
         loss = loss + square(torch.relu(under_y - positions[:, under, 1]) * under_gate, UNDER)
         # feet that were not seen are only kept from going further down: they never lift the seen body
         loss = loss + square(torch.relu(lowest - positions[:, under, 1]) * r_gate, DEEPER)

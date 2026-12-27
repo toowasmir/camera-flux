@@ -14,9 +14,11 @@ import pytest
 from camera_flux import cli
 from camera_flux import fill as real_fill
 from camera_flux import project as real_project
+from camera_flux.edit import Speed, Trim
 from camera_flux.export import write_bvh
 from camera_flux.quality import read_bvh
-from camera_flux.types import ActorTrack, CameraFluxError, Clip, Evidence, Motion, PoseResult
+from camera_flux.types import (ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult, Scene,
+                               SceneContact, Surface)
 
 from tests.app.test_cli import _install_standins, _make_pose_result
 
@@ -42,7 +44,7 @@ def _module(monkeypatch, name: str, **attrs) -> None:
 @pytest.fixture
 def run(monkeypatch, tmp_path):
     calls: list[tuple[str, dict[str, Any]]] = []
-    log: dict[str, list] = {"refine": [], "likeness": []}
+    log: dict[str, list] = {"refine": [], "refine_scene": [], "likeness": []}
     _install_standins(monkeypatch, calls=calls, frames=4)
 
     def evidence():
@@ -55,8 +57,9 @@ def run(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sys.modules["camera_flux.pose"], "estimate_motion", estimate_motion)
 
-    def refine(motion, seen, intrinsics):
+    def refine(motion, seen, intrinsics, *, scene=None):
         log["refine"].append(intrinsics)
+        log["refine_scene"].append(scene)
         motion = type(motion)(**{**motion.__dict__, "root_positions": motion.root_positions + 1.0})
         return types.SimpleNamespace(motion=motion, rounds=2)
 
@@ -153,16 +156,146 @@ def test_plan_edits_are_saved_in_the_project_and_previewed(run, monkeypatch, tmp
     )
     _module(monkeypatch, "edit", apply_edits=lambda motion, edits, weights: motion)
     written: list[str] = []
+    preview_scenes: list = []
     _module(
         monkeypatch,
         "preview",
-        write_preview_json=lambda motion, camera, clip, path: written.append(path.name),
+        write_preview_json=lambda motion, camera, clip, path, scene=None: (
+            written.append(path.name), preview_scenes.append(scene)),
         PreviewVideoWriter=lambda *a: (_ for _ in ()).throw(RuntimeError("no video")),
     )
     (tmp_path / "plan.json").write_text("{}", encoding="utf-8")
     assert run("--plan", str(tmp_path / "plan.json"), "--preview") == 0
     assert _saved()[-1]["edits"] == [edit]
     assert written == ["preview.json", "edited.json"]
+    assert preview_scenes and preview_scenes[0] is not None
+
+
+def _scene() -> Scene:
+    floor = Surface("floor", "floor", np.array([0.0, -0.025, 0.0]), np.array([0.0, 1.0, 0.0]),
+                    np.array([4.0, 0.05, 4.0]), np.eye(3), 1.0)
+    fence = Surface("fence_1", "fence", np.array([0.0, 0.55, 1.0]), np.array([0.0, 1.0, 0.0]),
+                    np.array([1.8, 1.1, 0.12]), np.eye(3), 0.85)
+    return Scene([floor, fence], [SceneContact("RightHand", 0, 2, "fence_1", np.array([0.0, 1.1, 1.0]),
+                                               np.array([0.0, 1.0, 0.0]))])
+
+
+def test_scene_is_detected_and_written_by_default(run):
+    assert run() == 0
+    assert (run.out / "scene.json").is_file()
+    scene = json.loads((run.out / "scene.json").read_text(encoding="utf-8"))
+    assert [s["id"] for s in scene["surfaces"]] == ["floor"]
+    assert run.log["refine_scene"] and run.log["refine_scene"][-1] is not None
+    assert _saved()[-1]["scene"] is run.log["refine_scene"][-1]
+
+
+def test_no_scene_skips_detection_and_scene_json(run, monkeypatch):
+    import camera_flux.scene as scene_module
+
+    called = []
+    monkeypatch.setattr(scene_module, "detect_scene", lambda *a, **kw: called.append(1))
+    assert run("--no-scene") == 0
+    assert called == []
+    assert run.log["refine_scene"] == [None]
+    assert _saved()[-1]["scene"] is None
+    assert not (run.out / "scene.json").exists()
+
+
+def test_scene_file_is_loaded_and_validated(run, tmp_path, capsys):
+    from camera_flux.scene import write_scene_json
+
+    path = tmp_path / "my_scene.json"
+    write_scene_json(_scene(), path)
+    assert run("--scene", str(path)) == 0
+    assert run.log["refine_scene"][-1] is not None
+    assert [s.id for s in run.log["refine_scene"][-1].surfaces] == ["floor", "fence_1"]
+    assert _saved()[-1]["scene"] is run.log["refine_scene"][-1]
+    written = json.loads((run.out / "scene.json").read_text(encoding="utf-8"))
+    assert [s["id"] for s in written["surfaces"]] == ["floor", "fence_1"]
+
+
+def test_bad_or_conflicting_scene_options_fail_early(run, tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    assert run("--scene", str(bad)) == 1
+    assert "not valid JSON" in capsys.readouterr().err
+    assert run.calls == []
+    good = tmp_path / "good.json"
+    good.write_text("{}", encoding="utf-8")
+    assert run("--scene", str(good), "--no-scene") == 1
+    assert "not both" in capsys.readouterr().err
+    assert run.calls == []
+
+
+@pytest.mark.parametrize("edit", [Trim(0, 4), Speed(2.0)])
+def test_edited_motion_uses_static_camera_for_moving_camera(run, monkeypatch, tmp_path, edit):
+    base_motion = _make_motion()
+    names = [*base_motion.joint_names, "LeftToeBase", "LeftToeEnd", "RightToeBase", "RightToeEnd"]
+    parents = [*base_motion.parents, 4, 7, 6, 9]
+    rest = np.vstack([base_motion.rest_positions, [0.1, 0.02, 0.1], [0.1, 0.02, 0.18],
+                      [-0.1, 0.02, 0.1], [-0.1, 0.02, 0.18]])
+    frames = len(base_motion.rotations)
+    motion = Motion(base_motion.fps, np.array(names), np.array(parents), rest,
+                    np.tile(np.eye(3), (len(names), 1, 1)),
+                    np.tile(np.eye(3), (frames, len(names), 1, 1)), base_motion.root_positions)
+    angles = np.linspace(0.0, 0.3, frames)
+    rotations = np.tile(np.eye(3), (frames, 1, 1))
+    rotations[:, 0, 0] = rotations[:, 2, 2] = np.cos(angles)
+    rotations[:, 0, 2] = np.sin(angles)
+    rotations[:, 2, 0] = -np.sin(angles)
+    positions = np.stack([0.1 * np.sin(angles), np.full(frames, 1.2), 3.0 + 0.2 * angles], axis=-1)
+    base = _make_pose_result(frames=frames)
+
+    def moving_estimate(clip, work_dir, weights_dir, *, camera_mode="static", focal_px=None):
+        camera = Camera(base.camera.intrinsics, rotations[0], positions[0],
+                        rotations=rotations, positions=positions)
+        track = ActorTrack(np.tile([1.0, 1.0, 9.0, 9.0], (frames, 1)), np.ones(frames, bool))
+        return PoseResult(motion, track, camera, None, None)
+
+    monkeypatch.setattr(sys.modules["camera_flux.pose"], "estimate_motion", moving_estimate)
+    plan = types.SimpleNamespace(summary="s", contacts=[], edits=[edit], notes=[])
+    _module(monkeypatch, "understand", plan_from_dict=lambda data, n: plan, plan_to_dict=lambda p: {},
+            anchor=lambda p, m: [])
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text("{}", encoding="utf-8")
+    assert run("--plan", str(plan_file)) == 0
+    fbx_calls = [data for name, data in run.calls if name == "write_fbx"]
+    assert len(fbx_calls) == 2
+    main, edited = fbx_calls
+    assert main["camera"].is_moving and len(main["motion"].rotations) == frames
+    assert len(edited["motion"].rotations) != frames
+    assert not edited["camera"].is_moving
+    assert edited["camera"].rotations is None and edited["camera"].positions is None
+    np.testing.assert_allclose(edited["camera"].rotation, rotations[0])
+    np.testing.assert_allclose(edited["camera"].position, positions[0])
+
+
+def test_failed_scene_redetection_keeps_the_first_scene(run, monkeypatch, tmp_path, capsys):
+    import camera_flux.scene as scene_module
+
+    real = scene_module.detect_scene
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return real(*args, **kwargs)
+        raise RuntimeError("scene boom")
+
+    monkeypatch.setattr(scene_module, "detect_scene", flaky)
+    plan = types.SimpleNamespace(summary="s", contacts=[object()], edits=[], notes=[])
+    _module(monkeypatch, "understand", plan_from_dict=lambda data, n: plan, plan_to_dict=lambda p: {},
+            anchor=lambda p, m: [])
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text("{}", encoding="utf-8")
+    assert run("--plan", str(plan_file)) == 0
+    out = capsys.readouterr().out
+    assert "Continuing with the scene detected before." in out
+    assert len(calls) == 2
+    scene = _saved()[-1]["scene"]
+    assert scene is not None
+    assert scene is run.log["refine_scene"][-1]
+    assert (run.out / "scene.json").is_file()
 
 
 def _videos(tmp_path: Path) -> list[str]:

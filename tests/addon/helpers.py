@@ -54,18 +54,71 @@ def write_video(path: Path, frames: list[np.ndarray], fourcc: str) -> None:
     writer.release()
 
 
-def make_result(folder: Path) -> Path:
+def moving_camera_data(frames: int = FRAMES) -> dict:
+    """A valid moving camera.json payload with ``frames`` poses (static fields hold frame 0)."""
+    w, h = SIZE
+    base = np.array([[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]])
+    rotations = [rot_y(15.0 * i) @ base for i in range(frames)]
+    positions = [np.array([0.05 * i, 1.0 + 0.01 * i, -4.0], dtype=np.float64) for i in range(frames)]
+    return {
+        "fps": FPS,
+        "intrinsics": [[200.0, 0, w / 2], [0, 200.0, h / 2], [0, 0, 1]],
+        "rotation": rotations[0].tolist(),
+        "position": positions[0].tolist(),
+        "moving": True,
+        "rotations": [r.tolist() for r in rotations],
+        "positions": [p.tolist() for p in positions],
+    }
+
+
+def scene_data() -> dict:
+    """A valid scene.json payload covering all five surface kinds."""
+    return {
+        "schema_version": 1,
+        "conventions": {
+            "units": "metres",
+            "up": [0, 1, 0],
+            "handedness": "right-handed",
+            "rotation": "world_from_local",
+            "normal": "unit outward normal",
+            "contact_frames": "clip frames, start inclusive, end exclusive",
+        },
+        "surfaces": [
+            {"id": "floor", "kind": "floor", "center": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0],
+             "size": [10.0, 0.1, 10.0], "rotation": np.eye(3).tolist(), "confidence": 1.0},
+            {"id": "fence_1", "kind": "fence", "center": [0.0, 1.0, 2.0], "normal": [0.0, 0.0, -1.0],
+             "size": [3.0, 2.0, 0.1], "rotation": np.eye(3).tolist(), "confidence": 0.9},
+            {"id": "wall_1", "kind": "wall", "center": [2.0, 1.5, -1.0], "normal": [-1.0, 0.0, 0.0],
+             "size": [0.1, 3.0, 4.0], "rotation": np.eye(3).tolist(), "confidence": 0.8},
+            {"id": "step_1", "kind": "step", "center": [-1.0, 0.1, 0.5], "normal": [0.0, 1.0, 0.0],
+             "size": [1.2, 0.2, 0.6], "rotation": np.eye(3).tolist(), "confidence": 0.85},
+            {"id": "prop_1", "kind": "prop", "center": [1.0, 0.5, -0.5], "normal": [0.0, 1.0, 0.0],
+             "size": [0.5, 1.0, 0.5], "rotation": rot_y(30.0).tolist(), "confidence": 0.75},
+        ],
+        "contacts": [
+            {"joint": "LeftFoot", "start": 0, "end": 4, "surface_id": "floor",
+             "point": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0], "source": "auto"},
+        ],
+    }
+
+
+def make_result(folder: Path, *, moving: bool = False, scene: bool = False) -> Path:
     """motion.bvh, camera.json (camera 4 m in front), mask.mp4: white in the left half of the picture."""
     folder.mkdir(parents=True, exist_ok=True)
     write_bvh(make_motion(), folder / "motion.bvh")
     w, h = SIZE
-    camera = {
-        "fps": FPS,
-        "intrinsics": [[200.0, 0, w / 2], [0, 200.0, h / 2], [0, 0, 1]],
-        "rotation": [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],  # looks along +Z, picture upright
-        "position": [0.0, 1.0, -4.0],
-    }
+    if moving:
+        camera = moving_camera_data()
+    else:
+        camera = {
+            "fps": FPS,
+            "intrinsics": [[200.0, 0, w / 2], [0, 200.0, h / 2], [0, 0, 1]],
+            "rotation": [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],  # looks along +Z, picture upright
+            "position": [0.0, 1.0, -4.0],
+        }
     (folder / "camera.json").write_text(json.dumps(camera), encoding="utf-8")
+    if scene:
+        (folder / "scene.json").write_text(json.dumps(scene_data()), encoding="utf-8")
     mask = np.zeros((h, w, 3), np.uint8)
     mask[:, : w // 2] = 255
     write_video(folder / "mask.mp4", [mask] * FRAMES, "vp09")

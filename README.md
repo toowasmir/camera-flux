@@ -4,7 +4,8 @@
 
 1. Skeleton animation (`motion.bvh` and `motion.fbx`)
 2. A per-frame actor matte (`mask.mp4`)
-3. A static camera (`camera.json`, and embedded in `motion.fbx`)
+3. A static or moving camera (`camera.json`, and embedded in `motion.fbx`)
+4. Reconstructed scene surfaces and real hand/foot contacts (`scene.json`)
 
 It compares its own result with the video and corrects it, lets a motion model fill in legs that the video does not show, offers several versions of such parts, and puts the movement on your own character. A written request with an AI of your choice is optional.
 
@@ -19,9 +20,10 @@ Use `.venv\Scripts\python.exe` (not plain `python`, which often points to anothe
 | File | Purpose |
 | --- | --- |
 | `motion.bvh` | Skeleton animation with 77 SOMA joints (right-handed, Y-up, metres). |
-| `motion.fbx` | Same skeleton animation plus the static camera. Requires Blender 4.5 or newer; skipped with a message if not found. |
+| `motion.fbx` | Same skeleton animation plus the static or animated moving camera. Requires Blender 4.5 or newer; skipped with a message if not found. |
 | `mask.mp4` | Greyscale actor matte (VP9), one frame per timeline frame at the source resolution. Video codecs require even dimensions, so an odd source side loses its last row or column. |
-| `camera.json` | Camera intrinsics, static camera pose (`rotation`, `position`), image size, fps, and coordinate conventions. |
+| `camera.json` | Camera intrinsics, pose (`rotation`, `position`), per-frame `rotations`/`positions` when `moving` is true, image size, fps, and coordinate conventions. |
+| `scene.json` | Reconstructed scene surfaces (`floor`, `fence`, `wall`, `step`, `prop`) and real hand/foot contacts in world metres (`--no-scene` skips it; `--scene FILE` loads your own). |
 | `motion_edited.bvh`, `motion_edited.fbx` | Only if you change the movement: the result with your changes. The original files stay. |
 | `plan.json` | Only with an AI: what it understood. `--plan plan.json` uses it again and sends nothing. |
 
@@ -92,8 +94,8 @@ Our test clips, before and after the correction (hidden legs are filled in after
 | Dance, tripod | 87 → 94 | 99 → 100 |
 | Dance, handheld (1) | 91 → 95 | 87 → 92 |
 | Dance, handheld (2) | 87 → 94 | 91 → 95 |
-| Fence vault, tripod | 80 → 91 | 77 → 80 |
-| Wall run, moving camera | 89 → 90 | 32 → 39 |
+| Fence vault, tripod | 80 → 91 | 77 → 80 *(hand-on-fence gap 2.3 → 0.04 cm)* |
+| Wall run, moving camera | 89 → 90 | 32 → 74 *(scene-aware; wall foot slide 36 → 9 cm/s)* |
 | Dance with extreme close-ups | 47 → 57 | 78 → 80 |
 
 These are six clips from one development PC, not a scientific benchmark. The wall run still needs clean-up by hand, and close-ups that show only a part of the body are not reliable. `scripts/benchmark.py` measures your own clips.
@@ -222,10 +224,8 @@ Neither Unity nor Unreal imports `.bvh` natively, so use `motion.fbx` (and `mask
 ## Filming tips and limitations
 
 - **Framing:** Keep one main actor with the whole body visible in the frame. Hidden legs are made up by AI and are less exact than visible ones; parts longer than 8 seconds are not filled in. When the person comes so close that only the chest is in the picture, the skeleton can sit too high.
-- **Camera:** A tripod gives the best result. A moving camera is detected and handled, but this is experimental: it needs a background with visible detail, the path over the floor can drift, and the exported camera does not match the picture. Disable electronic image stabilization (EIS) and avoid changing zoom during a shot.
-- **Hard movements are experimental:** vaults, wall runs and other parkour need clean-up by hand. The program does not know the fence or the wall, so hands may not rest on it exactly.
-- **Static camera position:** The exported camera position does not move. Walking shots can drift.
-- **Floor:** Assumes a flat floor. Stairs and raised platforms are flattened.
+- **Camera:** A tripod gives the best result. A moving camera is detected and exported frame by frame in `camera.json`, `motion.fbx`, the preview, and the Blender add-on, though its path over the floor comes from planted feet and can still drift over long shots. Disable electronic image stabilization (EIS) and avoid changing zoom during a shot.
+- **Scene & hard movements:** `scene.json` detects floors, fences, walls, steps, and stationary props from hand/foot contacts and locks contacts during refinement (`--no-scene` turns it off, `--scene FILE` uses your own). Complex vaults and wall runs can still need light hand clean-up, and surfaces that the actor never touches are not reconstructed.
 - **Foot contact:** Feet can dip up to about 3 cm into the floor.
 - **Matte edge:** A soft edge of about 6-10 pixels remains around the matte.
 - **Face:** No face animation is produced.
@@ -266,7 +266,8 @@ Peak VRAM in use on the machine was about **5 GB**, including the desktop.
 - `camera_flux/pose/` — detects and tracks the actor (YOLOX-X + ByteTrack), estimates 77-joint SOMA motion and camera (GEM-X + SOMA-X), and removes slow floor drift.
 - `camera_flux/fill/` — fills spans with hidden legs (NVIDIA Kimodo, small copied part in `camera_flux/_vendor/kimodo/`).
 - `camera_flux/understand/`, `camera_flux/edit.py` — the optional AI: picture sheets, providers, checked answers, and the changes to the movement.
-- `camera_flux/likeness.py`, `camera_flux/refine/` — compare the movement with the video, and correct it.
+- `camera_flux/scene/` — detects scene surfaces (`floor`, `fence`, `wall`, `step`, `prop`) and real hand/foot contacts, writes/validates `scene.json`, and measures contact error.
+- `camera_flux/likeness.py`, `camera_flux/refine/` — compare the movement with the video, lock real scene contacts, and correct the motion.
 - `camera_flux/project.py` — keeps what is needed to change a result later (hidden folder `.project` in the output folder).
 - `camera_flux/quality.py` — scores how steady the feet are and how smooth the movement is: `python -m camera_flux.quality motion.bvh`.
 - `camera_flux/retarget.py`, `blender/retarget.py` — put the movement on your character.
@@ -275,7 +276,7 @@ Peak VRAM in use on the machine was about **5 GB**, including the desktop.
 - `install.bat`, `update.bat`, `scripts/*.ps1` — installer and updater. After a change of a tracked file, `scripts\update.ps1 -WriteManifest` renews the list of shipped files.
 - `camera_flux/matte/` — tracks the actor mask (SAM 2.1 Base+), builds a trimap, refines edges (`guided` or `vitmatte`), and smooths flicker with DIS optical flow.
 - `camera_flux/export/` — writes `motion.bvh`, `camera.json`, and runs Blender in background mode for `motion.fbx`.
-- `blender/export_fbx.py` — standalone Blender script that imports the BVH, keys the rest pose at frame `-1`, stores the clip on frames `0..F-1`, adds the static camera, and exports FBX.
+- `blender/export_fbx.py` — standalone Blender script that imports the BVH, keys the rest pose at frame `-1`, stores the clip on frames `0..F-1`, adds the static or keyframed moving camera, and exports FBX.
 - `camera_flux/types.py` — shared types, coordinate conventions, and `CameraFluxError`.
 
 ### Running tests

@@ -1,6 +1,7 @@
 """Runs inside Blender with the installed add-on: ``blender ... --python in_blender.py -- job.json``."""
 
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -200,6 +201,155 @@ def import_result():
     assert the("CAMERA").data.background_images[0].clip.frame_start == -1
 
 
+def moving_scene():
+    """Import a moving camera.json and a scene.json: animated camera + proxy geometry."""
+    s = fresh()
+    s.result_folder = str(result)
+    assert bpy.ops.camera_flux.import_result() == {"FINISHED"}
+    scene = bpy.context.scene
+    frames = job["frames"]
+    camera = the("CAMERA")
+    assert scene.camera == camera
+
+    cfg = json.loads((result / "camera.json").read_text(encoding="utf-8"))
+    assert cfg["moving"] is True
+    from mathutils import Matrix, Vector
+
+    blender_from_world = Matrix(((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)))
+    opencv_from_blender = Matrix.Diagonal((1.0, -1.0, -1.0))
+    action = camera.animation_data.action
+    assert tuple(action.frame_range) == (1.0, float(frames)), tuple(action.frame_range)
+
+    positions = []
+    for i in range(frames):
+        scene.frame_set(i + 1)
+        bpy.context.view_layer.update()
+        got = camera.matrix_world.copy()
+        exp = (blender_from_world @ Matrix(cfg["rotations"][i]) @ opencv_from_blender).to_4x4()
+        exp.translation = blender_from_world @ Vector(cfg["positions"][i])
+        assert (got.translation - exp.translation).length < 1e-4, (i, got.translation, exp.translation)
+        q_got, q_exp = got.to_quaternion(), exp.to_quaternion()
+        angle = 2.0 * math.acos(min(1.0, abs(q_got.dot(q_exp))))
+        assert angle < 1e-3, (i, angle)
+        positions.append(tuple(got.translation))
+    assert max(np.linalg.norm(np.array(p) - np.array(positions[0])) for p in positions) > 0.1
+    if camera.rotation_mode == "QUATERNION":
+        scene.frame_set(1)
+        qs = []
+        for i in range(frames):
+            scene.frame_set(i + 1)
+            qs.append(tuple(camera.rotation_quaternion))
+        assert all(sum(a * b for a, b in zip(qs[i], qs[i + 1])) > 0.0 for i in range(frames - 1)), qs
+
+    collection = bpy.data.collections["camera-flux " + result.name]
+    scene_collection = bpy.data.collections["Scene"]
+    assert scene_collection.name in {c.name for c in collection.children}
+    objects = {o.name: o for o in scene_collection.objects}
+    assert set(objects) == {
+        "Scene_Floor", "Scene_Fence_1", "Scene_Wall_1", "Scene_Step_1", "Scene_Prop_1"
+    }, sorted(objects)
+
+    sc = json.loads((result / "scene.json").read_text(encoding="utf-8"))
+    bw = np.array(((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)))
+    for surf in sc["surfaces"]:
+        name = "Scene_" + "_".join(
+            part.capitalize() if part.isalpha() else part for part in surf["id"].split("_")
+        )
+        obj = objects[name]
+        assert obj.type == "MESH"
+        assert obj.display_type in {"SOLID", "WIRE"}
+        assert obj.data.materials, name
+        material = obj.data.materials[0]
+        assert material.surface_render_method == "BLENDED"
+        assert 0.0 < material.diffuse_color[3] < 0.5, (name, tuple(material.diffuse_color))
+
+        sx, sy, sz = surf["size"]
+        signs = np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                          [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], dtype=np.float64)
+        local = signs * (np.array([sx, sy, sz]) / 2.0)
+        rot = np.array(surf["rotation"], dtype=np.float64)
+        center = np.array(surf["center"], dtype=np.float64)
+        world = (local @ rot.T + center) @ bw.T
+        got = np.array([list(obj.matrix_world @ v.co) for v in obj.data.vertices])
+        assert got.shape == world.shape
+        for expected in world:
+            nearest = min(np.linalg.norm(got - expected, axis=1))
+            assert nearest < 1e-4, (name, expected, nearest)
+
+    # A failure while building proxies leaves no datablocks, including the Scene collection.
+    fresh()
+    s = bpy.context.window_manager.camera_flux
+    s.result_folder = str(result)
+    importer = sys.modules[MODULE + ".importer"]
+    original = importer._scene_proxy
+
+    def broken(collection, cfg):
+        bpy.data.collections.new("Scene")
+        bpy.data.meshes.new("Scene_Floor")
+        raise importer.CameraFluxError("scene broke")
+
+    importer._scene_proxy = broken
+    before = datablocks()
+    refused(bpy.ops.camera_flux.import_result, "scene broke")
+    importer._scene_proxy = original
+    assert datablocks() == before, (before, datablocks())
+
+
+def scene_ids():
+    """Unusual printable, long and colliding scene ids get safe unique Blender names."""
+    s = fresh()
+    s.result_folder = str(result)
+    assert bpy.ops.camera_flux.import_result() == {"FINISHED"}
+    collection = bpy.data.collections["Scene"]
+    objects = list(collection.objects)
+    sc = json.loads((result / "scene.json").read_text(encoding="utf-8"))
+    assert len(objects) == len(sc["surfaces"]), (len(objects), len(sc["surfaces"]))
+    names = [o.name for o in objects]
+    assert len(set(names)) == len(names), names
+    assert all(len(n.encode("utf-8")) <= 63 for n in names), names
+    assert all(o.type == "MESH" and len(o.data.vertices) == 8 for o in objects)
+    assert "Scene_Floor" in names
+    assert "Scene_Fence_1" in names
+    assert "Scene_Wall_Front_1" in names
+    assert all(n.startswith("Scene_") for n in names)
+    assert all(len(m.name.encode("utf-8")) <= 63 for m in bpy.data.meshes)
+
+
+def moving_cutout():
+    """Moving camera + cut-out plane: depth follows each frame's own camera pose."""
+    s = fresh()
+    s.result_folder, s.video, s.cutout = str(result), job["video"], True
+    assert bpy.ops.camera_flux.import_result() == {"FINISHED"}
+    scene = bpy.context.scene
+    frames = job["frames"]
+    camera = the("CAMERA")
+    plane = bpy.data.objects["Actor cut-out"]
+    assert plane.parent == camera
+
+    plane_depths = [abs(float(v.co.z)) for v in plane.data.vertices]
+    depth = plane_depths[0]
+    assert all(abs(d - depth) < 1e-5 for d in plane_depths), plane_depths
+
+    from mathutils import Vector
+
+    motions = sys.modules[MODULE + ".results"].read_motion(result / "motion.bvh")
+    hips = motions.world_pos[:, motions.names.index("Hips")]
+    depths = []
+    for i in range(frames):
+        scene.frame_set(i + 1)
+        bpy.context.view_layer.update()
+        matrix = camera.matrix_world
+        forward = matrix.to_3x3() @ Vector((0.0, 0.0, -1.0))
+        depths.append((Vector(hips[i]) - matrix.translation).dot(forward))
+    depths.sort()
+    expected = max(depths[len(depths) // 2], 0.5)
+    print("MOVING_CUTOUT_DEPTH", depth, expected)
+    assert expected > 0.5, expected
+    assert abs(depth - expected) < 1e-4, (depth, expected)
+    # The stale-last-frame bug used to clamp the depth to 0.5 here.
+    assert abs(depth - 0.5) > 0.1, depth
+
+
 def user_scene_is_kept():
     s = fresh(empty=False)  # cube, camera, light
     s.result_folder = str(result)
@@ -323,6 +473,6 @@ def make_from_video():
     assert process.poll() is not None
 
 
-{f.__name__: f for f in (import_result, units, nothing_left, apply_refusals, user_scene_is_kept, make_character, apply_to_armature, make_from_video)}[
+{f.__name__: f for f in (import_result, moving_scene, scene_ids, moving_cutout, units, nothing_left, apply_refusals, user_scene_is_kept, make_character, apply_to_armature, make_from_video)}[
     job["scenario"]]()
 Path(job["out"] + ".ok").write_text("OK")

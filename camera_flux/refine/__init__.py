@@ -12,9 +12,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from camera_flux import likeness, quality
-from camera_flux.types import Evidence, Motion
+from camera_flux.types import Evidence, Motion, Scene, joint_positions
 
-from ._feet import _gate
+from ._feet import _gate, _scene_targets
 from ._solve import _exp_numpy, _fit, _log, _seen
 
 STRETCH_S, WORSE = 0.3, 1.0  # a stretch whose error rises more (percent of the height) goes back
@@ -32,21 +32,53 @@ class RefineResult:
     rounds: int  # rounds that were kept
 
 
-def refine(motion: Motion, evidence: Evidence, intrinsics: np.ndarray, *, rounds: int = 4) -> RefineResult:
+def _contact_drift(motion: Motion, scene: Scene | None) -> float | None:
+    """Mean gap and frame-to-frame slip of all non-floor scene contacts, in metres."""
+    targets = _scene_targets(motion, scene)
+    if not targets:
+        return None
+    positions = joint_positions(motion)
+    gaps, slips = [], []
+    for target in targets:
+        span = target.frames
+        diff = positions[span, target.joint] - target.target
+        if target.plane_only:
+            gaps.append(np.abs(diff @ target.normal))
+        else:
+            gaps.append(np.linalg.norm(diff, axis=1))
+        if len(span) > 1:
+            slips.append(np.linalg.norm(np.diff(positions[span, target.joint], axis=0), axis=1))
+    gap = float(np.mean(np.concatenate(gaps)))
+    slip = float(np.mean(np.concatenate(slips))) if slips else 0.0
+    return gap + slip
+
+
+def refine(motion: Motion, evidence: Evidence, intrinsics: np.ndarray, *, rounds: int = 4,
+           scene: Scene | None = None) -> RefineResult:
     before = likeness.measure(motion, evidence, intrinsics)
     best, after, kept = motion, before, 0
     seen = _seen(motion, evidence)
     if seen.any():
-        lowest_quality = quality.measure(motion).total - 1.0
+        lowest_quality = quality.measure(motion, scene=scene).total - 1.0
+        drift = _contact_drift(motion, scene) if scene is not None else None
         for round_ in range(rounds):
             hold, plant, loose = ROUNDS[min(round_, len(ROUNDS) - 1)]
-            candidate = _fit(motion, best, evidence, intrinsics, seen, (hold, plant, loose))
+            candidate = _fit(motion, best, evidence, intrinsics, seen, (hold, plant, loose), scene)
             candidate = _guard(motion, candidate, evidence, intrinsics, before.error)
             score = likeness.measure(candidate, evidence, intrinsics)
-            if score.total <= after.total or quality.measure(candidate).total < lowest_quality:
+            if quality.measure(candidate, scene=scene).total < lowest_quality:
                 continue
             gain = score.total - after.total
+            new_drift = _contact_drift(candidate, scene) if scene is not None else None
+            accepted = gain > 0
+            if not accepted and drift is not None and new_drift is not None:
+                # already high likeness: lock scene contacts if likeness holds and contact drift drops
+                accepted = score.total >= after.total and new_drift < drift - max(1e-3, 0.01 * drift)
+            if not accepted:
+                continue
             best, after, kept = candidate, score, kept + 1
+            if new_drift is not None:
+                drift = new_drift
             if gain < MIN_GAIN:
                 break
     return RefineResult(best, before, after, kept)

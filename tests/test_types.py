@@ -61,3 +61,55 @@ def test_evidence_must_fit_the_motion():
     assert good.keypoints.shape == (4, 77, 3)
     with pytest.raises(ValueError, match="camera_positions"):
         Evidence(np.zeros((4, 77, 3)), np.tile(np.eye(3), (4, 1, 1)), np.zeros((3, 3)))
+
+
+def test_camera_static_and_moving_save_load(tmp_path):
+    from camera_flux.types import Camera
+
+    K = default_intrinsics(640, 480)
+    static = Camera(K, np.eye(3), np.array([0.0, 1.5, -3.0]))
+    assert not static.is_moving
+    assert static.frame_count == 1
+    np.testing.assert_array_equal(static.position_at(5), static.position)
+    static.save(tmp_path / "static.npz")
+    reloaded = Camera.load(tmp_path / "static.npz")
+    assert not reloaded.is_moving
+    np.testing.assert_allclose(reloaded.position, static.position)
+
+    rots = np.tile(np.eye(3), (4, 1, 1))
+    poss = np.array([[0.0, 1.5, -3.0], [0.1, 1.5, -3.0], [0.2, 1.5, -3.0], [0.3, 1.5, -3.0]])
+    moving = Camera(K, rots[0], poss[0], rotations=rots, positions=poss)
+    assert moving.is_moving
+    assert moving.frame_count == 4
+    np.testing.assert_allclose(moving.position_at(2), poss[2])
+    np.testing.assert_allclose(moving.position_at(99), poss[-1])
+    moving.save(tmp_path / "moving.npz")
+    reloaded_m = Camera.load(tmp_path / "moving.npz")
+    assert reloaded_m.is_moving
+    np.testing.assert_allclose(reloaded_m.positions, poss)
+
+    with pytest.raises(ValueError, match="both be set"):
+        Camera(K, np.eye(3), np.zeros(3), rotations=rots)
+    with pytest.raises(ValueError, match="positions"):
+        Camera(K, np.eye(3), np.zeros(3), rotations=rots, positions=poss[:2])
+
+
+def test_scene_surface_and_contact_validation():
+    from camera_flux.types import Scene, SceneContact, Surface
+
+    floor = Surface("floor", "floor", np.zeros(3), np.array([0.0, 1.0, 0.0]), np.array([4.0, 0.05, 4.0]), np.eye(3))
+    fence = Surface("fence_1", "fence", np.array([0.0, 0.55, 1.0]), np.array([0.0, 1.0, 0.0]),
+                    np.array([2.0, 1.1, 0.12]), np.eye(3), confidence=0.85)
+    c = SceneContact("RightHand", 10, 25, "fence_1", np.array([0.2, 1.1, 1.0]), np.array([0.0, 1.0, 0.0]))
+    scene = Scene([floor, fence], [c])
+    assert scene.surface("fence_1") is fence
+    assert scene.surface("missing") is None
+
+    with pytest.raises(ValueError, match="unknown surface"):
+        Scene([floor], [c])
+    with pytest.raises(ValueError, match="unique"):
+        Scene([floor, floor], [])
+    with pytest.raises(ValueError, match="unit vector"):
+        Surface("bad", "wall", np.zeros(3), np.array([0.0, 2.0, 0.0]), np.ones(3), np.eye(3))
+    with pytest.raises(ValueError, match="span"):
+        SceneContact("LeftFoot", 10, 10, "floor", np.zeros(3), np.array([0.0, 1.0, 0.0]))

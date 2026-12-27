@@ -393,3 +393,58 @@ A failure in refine, versions or project is a warning, never the end of the run.
 `blender/addon/camera_flux/` (packed as a zip by `scripts/build_addon.py`) works without the camera-flux environment for finished results: import a result folder (skeleton, camera,
 the video behind it, the mask), and put the motion on the selected armature with the code of `blender/retarget.py`. With the path of a camera-flux folder in its
 settings it can also start `main.py` for a video in the background and import the result. It never blocks Blender and sends nothing.
+
+## Scene and moving camera (0.5)
+
+Milestone 0.5 adds **moving camera export**, **reconstructed scene geometry** (`floor`, `fence`, `wall`, `step`, `prop`), and **real surface contacts** in `refine` and `quality`, without any new model weights or licences.
+
+### Moving camera (`types.Camera`, `camera.json`, `motion.fbx`, Blender add-on, preview)
+
+- `Camera` keeps `rotation (3, 3)` and `position (3,)` (frame 0 / representative pose) and adds optional per-frame `rotations (T, 3, 3)` and `positions (T, 3)` (`None` when static). `Camera.is_moving` is True when both are set.
+- `pose.estimate_motion` populates `Camera.rotations` and `Camera.positions` from the measured camera path when the camera moved (the same frames stored in `Evidence`), and no longer warns that the exported camera is static.
+- `camera.json` stays backward-compatible with schema 1: `intrinsics`, `rotation`, `position`, `fps`, `image_size`, plus:
+  - `"moving": bool`
+  - When `"moving"` is true: `"rotations"` (`T x 3 x 3`) and `"positions"` (`T x 3`) in world metres / OpenCV `world_from_camera`.
+- `export.write_fbx` / `blender/export_fbx.py`: when `camera.is_moving`, keyframes `Camera` `location` and `rotation_quaternion` (with shortest-path sign continuity so rotations never flip) on frames `0..F-1` (matching the shifted armature action, landing on frames `1..F` under default Blender import). Frame `-1` holds frame 0's camera pose.
+- `blender/addon/camera_flux/importer.py`: when `camera.json` has `"moving": true` and valid `rotations`/`positions`, keyframes the imported camera on frames `1..F` (quaternion shortest-path).
+- `preview.py` / `figure.js`: when `camera.is_moving`, `preview.json`'s `camera` object also carries `Rs` (list of `T` 3x3 matrices, rounded to 4 decimals) and `ts` (list of `T` 3-vectors, rounded to 3 decimals) so the overlay tracks moving-camera videos frame by frame.
+
+### Scene geometry and real contacts (`camera_flux/scene/`)
+
+Shared types in `camera_flux/types.py`:
+- `Surface(id, kind, center, normal, size, rotation, confidence)` where `kind` is one of `"floor" | "fence" | "wall" | "step" | "prop"`.
+- `SceneContact(joint, start, end, surface_id, point, normal, source)` where `joint` is `"LeftHand" | "RightHand" | "LeftFoot" | "RightFoot"`, `start..end` are clip frames (end exclusive), and `source` is `"auto" | "ai" | "manual"`.
+- `Scene(surfaces, contacts)`: always includes `"floor"` at `y = 0` when detected from a motion.
+
+Functions in `camera_flux/scene/`:
+
+```python
+# camera_flux/scene/__init__.py
+def detect_scene(motion: Motion, evidence: Evidence | None = None, intrinsics: np.ndarray | None = None, *,
+                 ai_contacts: Sequence[Contact] = ()) -> Scene
+    # Detects stationary hand/foot contacts from motion + optional 2D evidence + optional AI contacts,
+    # classifies them into floor, fence, wall, step, and prop surfaces in world metres.
+    # Plain floor motions (e.g. dance on flat floor) emit only the floor surface and floor contacts.
+
+def write_scene_json(scene: Scene, path: Path) -> None     # atomic, schema_version 1
+def read_scene_json(path: Path) -> Scene                   # strict validation -> CameraFluxError on damage
+def scene_contact_error(motion: Motion, scene: Scene) -> dict[str, float]
+    # Honest contact diagnostics in cm: mean/max surface gap and slide across non-floor (and all) contacts.
+```
+
+### Real contacts in `refine` and `quality`
+
+- `refine.refine(motion, evidence, intrinsics, *, rounds: int = 4, scene: Scene | None = None) -> RefineResult`:
+  - When `scene` is provided, non-floor `SceneContact` spans lock the contacting joint (`LeftHand`/`RightHand`/`LeftFoot`/`RightFoot`, plus `ToeBase` for feet) to the contact `point` and surface plane during `[start, end)` with zero-slide penalty and surface non-penetration, while elevated foot contacts (`step`/`wall`) are NOT pulled down to `y = 0`.
+  - When `scene` is `None`, behavior is identical to 0.4.0.
+- `quality.measure(motion, span=None, *, scene: Scene | None = None) -> Quality`:
+  - When `scene` is `None`, behavior is identical to 0.4.0.
+  - When `scene` is provided, frames where a foot rests on a detected `step` or `wall` surface measure floating relative to that support surface's top height instead of penalizing standing on an elevated surface as floating above `y = 0`.
+
+### Output files, CLI, Project, and Blender add-on
+
+- Output folder gains `scene.json` (listed in `OUTPUT_FILENAMES`).
+- CLI gains `--no-scene` (skip scene detection / use floor-only refine) and `--scene FILE` (use a user-provided `scene.json`).
+- `project.py` saves and loads moving `Camera` and optional `Scene` in `.project` (backward-compatible with format 1 projects that lack them).
+- `preview.py` / `figure.js` include compact `scene` surfaces in `preview.json` and draw detected non-floor surfaces (fence, wall, step, prop) in the 3D orbit view as subtle studio wireframes.
+- `blender/addon/camera_flux/` reads `scene.json` if present and imports clean named proxy meshes (`Scene_Floor`, `Scene_Fence_*`, `Scene_Wall_*`, `Scene_Step_*`, `Scene_Prop_*`) into a `Scene` sub-collection with semi-transparent viewport display.

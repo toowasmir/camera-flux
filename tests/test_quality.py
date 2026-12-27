@@ -5,7 +5,7 @@ import pytest
 
 from camera_flux import quality
 from camera_flux.export import write_bvh
-from camera_flux.types import Motion, joint_positions
+from camera_flux.types import Motion, Scene, SceneContact, Surface, joint_positions
 
 NAMES = ["Hips", "Head", "LeftLeg", "LeftFoot", "RightLeg", "RightFoot"]
 PARENTS = [-1, 0, 0, 2, 0, 4]
@@ -66,6 +66,64 @@ def test_pops_and_jitter_only_count_in_their_span():
 
 def test_very_short_motion():
     assert quality.measure(motion(still(1))).total == pytest.approx(100)
+
+
+def step_scene(start: int, end: int, top: float = 0.8, contacts: bool = True) -> Scene:
+    floor = Surface("floor", "floor", np.zeros(3), np.array([0.0, 1.0, 0.0]), np.array([4.0, 0.05, 4.0]),
+                    np.eye(3))
+    step = Surface("step_1", "step", np.array([0.0, top - 0.15, 0.0]), np.array([0.0, 1.0, 0.0]),
+                   np.array([1.0, 0.3, 1.0]), np.eye(3))
+    spans = [] if not contacts else [
+        SceneContact("LeftFoot", start, end, "step_1", np.array([0.1, top, 0.0]), np.array([0.0, 1.0, 0.0])),
+        SceneContact("RightFoot", start, end, "step_1", np.array([-0.1, top, 0.0]), np.array([0.0, 1.0, 0.0])),
+    ]
+    return Scene([floor, step], spans)
+
+
+def test_scene_none_and_span_are_unchanged():
+    m = motion(still())
+    plain = quality.measure(m)
+    assert quality.measure(m, scene=None) == plain
+    assert quality.measure(m, (10, 80), scene=None) == quality.measure(m, (10, 80))
+    empty = Scene([], [])
+    assert quality.measure(m, scene=empty) == plain
+
+
+def test_standing_on_a_step_is_not_floating():
+    root = still()  # 120 frames = 4 s
+    root[:, 1] += 0.8
+    m = motion(root)
+    scene = step_scene(0, 45)  # 1.5 s on the step, then the motion ends above it
+    on_step = quality.measure(m, (0, 45), scene=scene)
+    plain = quality.measure(m, (0, 45))
+    assert plain.floating_cm == pytest.approx(80, abs=1)
+    assert on_step.floating_cm < 1
+    assert on_step.sinking_cm == pytest.approx(0)
+    assert on_step.total > plain.total
+    assert on_step.total > 95
+
+
+def test_mid_air_above_a_step_is_still_floating():
+    root = still()
+    root[:, 1] += 0.8 + 0.15  # 15 cm above the step top
+    m = motion(root)
+    scene = step_scene(0, 120)
+    air = quality.measure(m, scene=scene)
+    assert air.floating_cm == pytest.approx(15, abs=1)
+    assert air.total < 80
+    # without an active contact the same height is 95 cm above the floor
+    no_contact = quality.measure(m, scene=step_scene(0, 120, contacts=False))
+    assert no_contact.floating_cm == pytest.approx(95, abs=1)
+    assert no_contact.total < air.total
+
+
+def test_scene_does_not_hide_sinking_under_the_floor():
+    root = still()
+    root[:, 1] -= 0.1
+    m = motion(root)
+    q = quality.measure(m, (0, 45), scene=step_scene(0, 45))
+    assert q.sinking_cm == pytest.approx(10, abs=0.5)
+    assert q.floating_cm < 1
 
 
 def test_command_reads_our_bvh(tmp_path, capsys):

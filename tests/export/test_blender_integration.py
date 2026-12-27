@@ -11,7 +11,7 @@ import pytest
 
 from camera_flux.export import find_blender, write_bvh, write_fbx
 from camera_flux.types import Camera, CameraFluxError, Motion, default_intrinsics, joint_positions
-from tests.export.helpers import make_soma77_motion, rot_x, rot_y, rot_z
+from tests.export.helpers import geodesic_deg, make_soma77_motion, rot_x, rot_y, rot_z
 
 pytestmark = pytest.mark.blender
 
@@ -84,6 +84,21 @@ for fr in range(1, frames + 1):
 # Camera projection check if camera is present.
 cam_info = None
 cams = [o for o in scene.objects if o.type == "CAMERA"]
+cam_frames = []
+if cams:
+    cam = cams[0]
+    for fr in range(1, frames + 1):
+        scene.frame_set(fr)
+        deps = bpy.context.evaluated_depsgraph_get()
+        cam_ev = cam.evaluated_get(deps)
+        mat = cam_ev.matrix_world
+        cam_frames.append({
+            "loc": [float(v) for v in mat.translation],
+            "rot": [[float(v) for v in row] for row in mat.to_3x3()],
+            "quat": [float(v) for v in mat.to_quaternion()],
+            "keyed_quat": [float(v) for v in cam.rotation_quaternion] if cam.rotation_mode == "QUATERNION" else None,
+            "rot_mode": cam.rotation_mode,
+        })
 if cams and cfg.get("res_x") and cfg.get("res_y"):
     cam = cams[0]
     scene.camera = cam
@@ -120,6 +135,7 @@ out = {
     "rest": rest,
     "anim": anim,
     "camera": cam_info,
+    "cam_frames": cam_frames,
 }
 Path(cfg["out_json"]).write_text(json.dumps(out), encoding="utf-8")
 """
@@ -477,6 +493,174 @@ def test_blender_default_import_frame_alignment(tmp_path: Path, motion: Motion) 
             f"f1={errs[0]:.4f} mm f{check_indices[1]+1}={errs[1]:.4f} mm f{frames}={errs[2]:.4f} mm"
         )
         assert all(err < 1.0 for err in errs), f"{mode} frame errors (mm): {errs}"
+
+
+def _expected_blender_camera_pose(rot_wc: np.ndarray, pos_w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    blender_from_world = _WORLD_FROM_BLENDER.T
+    opencv_from_blender_cam = np.diag([1.0, -1.0, -1.0])
+    rot_bl = blender_from_world @ rot_wc @ opencv_from_blender_cam
+    pos_bl = blender_from_world @ pos_w
+    return rot_bl, pos_bl
+
+
+def _canonical_quat_wxyz(r: np.ndarray) -> np.ndarray:
+    """Matrix -> quaternion with canonical w >= 0 (would flip sign crossing 180 deg)."""
+    t = float(np.trace(r))
+    if t > 0.0:
+        s = 2.0 * np.sqrt(t + 1.0)
+        q = np.array([0.25 * s, (r[2, 1] - r[1, 2]) / s, (r[0, 2] - r[2, 0]) / s, (r[1, 0] - r[0, 1]) / s])
+    elif r[0, 0] >= r[1, 1] and r[0, 0] >= r[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2])
+        q = np.array([(r[2, 1] - r[1, 2]) / s, 0.25 * s, (r[0, 1] + r[1, 0]) / s, (r[0, 2] + r[2, 0]) / s])
+    elif r[1, 1] >= r[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2])
+        q = np.array([(r[0, 2] - r[2, 0]) / s, (r[0, 1] + r[1, 0]) / s, 0.25 * s, (r[1, 2] + r[2, 1]) / s])
+    else:
+        s = 2.0 * np.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1])
+        q = np.array([(r[1, 0] - r[0, 1]) / s, (r[0, 2] + r[2, 0]) / s, (r[1, 2] + r[2, 1]) / s, 0.25 * s])
+    return -q if q[0] < 0.0 else q
+
+
+def test_blender_moving_camera_fbx_poses_and_no_quaternion_flip(tmp_path: Path, motion: Motion) -> None:
+    """write_fbx exports a moving camera: re-imported poses match every frame, no 180-deg flips."""
+    blender = _blender_exe()
+    frames = len(motion.rotations)
+    rotations = np.empty((frames, 3, 3), dtype=np.float64)
+    positions = np.empty((frames, 3), dtype=np.float64)
+    for i in range(frames):
+        # Sweep more than 180 degrees across the clip so raw quaternion signs would flip.
+        angle = 130.0 + 10.0 * i
+        rotations[i] = rot_y(angle) @ rot_x(-8.0 + 0.5 * i) @ rot_z(4.0)
+        positions[i] = np.array([0.8 + 0.05 * i, 1.35 - 0.02 * i, 3.6 - 0.08 * i], dtype=np.float64)
+    camera = Camera(
+        intrinsics=default_intrinsics(1280, 720),
+        rotation=rotations[0],
+        position=positions[0],
+        rotations=rotations,
+        positions=positions,
+    )
+    fbx_path = tmp_path / "moving.fbx"
+    write_fbx(motion, camera, fbx_path, blender)
+
+    expected_rot = np.stack([_expected_blender_camera_pose(rotations[i], positions[i])[0] for i in range(frames)])
+    expected_pos = np.stack([_expected_blender_camera_pose(rotations[i], positions[i])[1] for i in range(frames)])
+
+    for importer in ("import_scene.fbx", "wm.fbx_import"):
+        data = _inspect_in_blender(
+            tmp_path, blender, importer, fbx_path, motion.joint_names.tolist(), frames
+        )
+        assert data["arm_key_range"] == [1.0, float(frames)]
+        assert data["cam_key_range"] == [1.0, float(frames)], f"{importer} cam keys: {data['cam_key_range']}"
+        assert len(data["cam_frames"]) == frames
+        pos_err = 0.0
+        rot_err = 0.0
+        for i, got in enumerate(data["cam_frames"]):
+            got_pos = np.array(got["loc"], dtype=np.float64)
+            got_rot = np.array(got["rot"], dtype=np.float64)
+            pos_err = max(pos_err, float(np.linalg.norm(got_pos - expected_pos[i])))
+            rot_err = max(rot_err, geodesic_deg(got_rot, expected_rot[i]))
+        # The camera really moved over the clip.
+        span = float(np.linalg.norm(expected_pos[-1] - expected_pos[0]))
+        assert span > 0.5
+        print(
+            f"\n[moving {importer}] pos_err={pos_err:.6f} m, rot_err={rot_err:.6f} deg "
+            f"rot_mode={data['cam_frames'][0]['rot_mode']}"
+        )
+        assert pos_err < 1e-3, f"{importer} camera position error: {pos_err} m"
+        assert rot_err < 0.05, f"{importer} camera rotation error: {rot_err} deg"
+
+        # Consecutive keyed quaternions must stay in the same hemisphere (shortest path).
+        keyed = [np.array(c["keyed_quat"]) for c in data["cam_frames"] if c["keyed_quat"] is not None]
+        if len(keyed) == frames:
+            dots = [float(np.dot(keyed[i], keyed[i + 1])) for i in range(frames - 1)]
+            assert min(dots) > 0.0, f"{importer} quaternion sign flip: {dots}"
+
+        # Confirm the trajectory really crosses the 180-degree boundary so the
+        # canonical quaternions would flip sign without shortest-path continuity.
+        canonical = [_canonical_quat_wxyz(r) for r in expected_rot]
+        raw_dots = [float(np.dot(canonical[i], canonical[i + 1])) for i in range(frames - 1)]
+        assert min(raw_dots) < 0.0, f"trajectory did not cross 180 deg: {raw_dots}"
+
+
+_CAMERA_KEYS_SCRIPT = r"""
+import json
+import sys
+from pathlib import Path
+
+import bpy
+
+cfg = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text(encoding="utf-8"))
+sys.path.insert(0, cfg["blender_dir"])
+import export_fbx
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+cam = export_fbx._create_camera(scene, cfg["camera"])
+assert cam.rotation_mode == "QUATERNION"
+expected = export_fbx._camera_matrix_blender(
+    cfg["camera"]["rotations"][0], cfg["camera"]["positions"][0]
+)
+assert (cam.matrix_world.translation - expected.translation).length < 1e-5
+assert (cam.matrix_world.to_quaternion().rotation_difference(expected.to_quaternion()).angle) < 1e-5
+tracks = {}
+for fcurve in export_fbx._iter_action_fcurves(cam.animation_data.action):
+    tracks.setdefault(fcurve.data_path, {})[fcurve.array_index] = sorted(
+        ([float(kp.co.x), float(kp.co.y)] for kp in fcurve.keyframe_points),
+        key=lambda point: point[0],
+    )
+Path(cfg["out"]).write_text(json.dumps(tracks), encoding="utf-8")
+"""
+
+
+def test_blender_export_fbx_camera_keys_frame_minus_one_and_continuity(tmp_path: Path) -> None:
+    blender = _blender_exe()
+    import subprocess
+
+    script = tmp_path / "camera_keys.py"
+    script.write_text(_CAMERA_KEYS_SCRIPT, encoding="utf-8")
+    frames = 4
+    rotations = [rot_y(100.0 * i).tolist() for i in range(frames)]
+    positions = [[0.1 * i, 1.2, -3.0] for i in range(frames)]
+    camera_cfg = {
+        "intrinsics": [[200.0, 0.0, 80.0], [0.0, 200.0, 60.0], [0.0, 0.0, 1.0]],
+        "rotation": rotations[0],
+        "position": positions[0],
+        "moving": True,
+        "rotations": rotations,
+        "positions": positions,
+    }
+    out_json = tmp_path / "keys.json"
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({
+            "blender_dir": str(Path(__file__).resolve().parents[2] / "blender"),
+            "camera": camera_cfg,
+            "out": str(out_json),
+        }),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [str(blender), "--background", "--factory-startup", "--python-exit-code", "1",
+         "--python", str(script), "--", str(cfg_path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stderr}\n{proc.stdout}"
+    tracks = json.loads(out_json.read_text(encoding="utf-8"))
+    assert set(tracks) == {"location", "rotation_quaternion"}
+    for path, axes in tracks.items():
+        for axis, points in axes.items():
+            xs = [p[0] for p in points]
+            assert xs[0] == -1.0 and xs[1:] == [float(i) for i in range(frames)], (path, axis, xs)
+            # Frame -1 holds frame 0's pose.
+            assert abs(points[0][1] - points[1][1]) < 1e-5, (path, axis, points[:2])
+    # Quaternion shortest-path: consecutive frames stay in the same hemisphere.
+    by_axis = tracks["rotation_quaternion"]
+    quats = []
+    for i in range(1, frames + 1):
+        q = [by_axis[str(axis)][i][1] for axis in range(4)]
+        quats.append(np.array(q, dtype=np.float64))
+    dots = [float(np.dot(quats[i], quats[i + 1])) for i in range(frames - 1)]
+    assert min(dots) > 0.0, dots
 
 
 def test_blender_failed_fbx_preserves_existing_file(

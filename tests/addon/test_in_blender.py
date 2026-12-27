@@ -74,6 +74,39 @@ def test_import(blender, clip, tmp_path):
         assert abs(int(left[0]) - (30 + 28 * (frame - 1))) <= 8, (frame, left)  # video frame = Blender frame
 
 
+def test_import_moving_camera_and_scene(blender, tmp_path):
+    result = helpers.make_result(tmp_path / "moving-scene", moving=True, scene=True)
+    blender("moving_scene", tmp_path, result=str(result), frames=helpers.FRAMES)
+
+
+def test_import_scene_unusual_and_long_ids(blender, tmp_path):
+    folder = helpers.make_result(tmp_path / "scene-ids")
+    scene = helpers.scene_data()
+    scene["surfaces"][1]["id"] = "fence 1"
+    scene["surfaces"][2]["id"] = "wall:front/1"
+    scene["surfaces"][3]["id"] = "x" * 120
+    scene["surfaces"][4]["id"] = "x" * 119 + "y"
+    extra = dict(scene["surfaces"][4])
+    extra["id"] = "ş" * 120
+    scene["surfaces"].append(extra)
+    (folder / "scene.json").write_text(json.dumps(scene, ensure_ascii=False), encoding="utf-8")
+    blender("scene_ids", tmp_path, result=str(folder), frames=helpers.FRAMES)
+
+
+def test_import_moving_camera_cutout_depth(blender, tmp_path):
+    result = helpers.make_result(tmp_path / "moving-cutout", moving=True)
+    video = tmp_path / "video.mp4"
+    w, h = helpers.SIZE
+    helpers.write_video(video, [np.full((h, w, 3), 80, np.uint8)] * helpers.FRAMES, "mp4v")
+    blender(
+        "moving_cutout",
+        tmp_path,
+        result=str(result),
+        video=str(video),
+        frames=helpers.FRAMES,
+    )
+
+
 def test_user_scene_and_undo(blender, clip, tmp_path):
     broken = helpers.make_result(tmp_path / "broken")
     (broken / "motion.fbx").write_bytes(b"not an fbx")

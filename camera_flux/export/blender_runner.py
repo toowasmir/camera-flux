@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -200,7 +201,37 @@ def _extract_error_tail(stdout: str, stderr: str, max_lines: int = 25) -> str:
     return "\n".join(lines)
 
 
+def _iter_scalars(value):
+    if hasattr(value, "flat"):
+        for item in value.flat:
+            yield item
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_scalars(item)
+    else:
+        yield value
+
+
+def _require_finite(name: str, value) -> None:
+    try:
+        finite = all(math.isfinite(float(item)) for item in _iter_scalars(value))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CameraFluxError(
+            f"Camera {name} contains a value that is not a finite number. Re-run camera estimation."
+        ) from exc
+    if not finite:
+        raise CameraFluxError(
+            f"Camera {name} contains NaN or infinite values. Re-run camera estimation."
+        )
+
+
 def _validate_camera(camera: Camera) -> None:
+    _require_finite("intrinsics", camera.intrinsics)
+    _require_finite("rotation", camera.rotation)
+    _require_finite("position", camera.position)
+    if camera.is_moving:
+        _require_finite("rotations", camera.rotations)
+        _require_finite("positions", camera.positions)
     fx = float(camera.intrinsics[0, 0])
     fy = float(camera.intrinsics[1, 1])
     cx = float(camera.intrinsics[0, 2])
@@ -208,6 +239,19 @@ def _validate_camera(camera: Camera) -> None:
     if fx <= 0.0 or fy <= 0.0 or cx <= 0.0 or cy <= 0.0:
         raise CameraFluxError(
             f"Camera intrinsics must have positive focal lengths and principal point (got fx={fx}, fy={fy}, cx={cx}, cy={cy})."
+        )
+
+
+def _validate_moving_camera(camera: Camera, motion: Motion) -> None:
+    if not camera.is_moving:
+        return
+    frames = len(motion.rotations)
+    n_rot = len(camera.rotations)
+    n_pos = len(camera.positions)
+    if n_rot != frames or n_pos != frames:
+        raise CameraFluxError(
+            f"Moving camera has {n_rot} rotations and {n_pos} positions, but the motion has "
+            f"{frames} frames. Pass one camera pose per motion frame."
         )
 
 
@@ -224,7 +268,13 @@ def validate_blender_exe(blender: Path) -> Path:
 def write_job_json(job_path: Path, job: dict) -> None:
     """Write a Blender job JSON file with clear disk-full / permission errors."""
     try:
-        job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+        text = json.dumps(job, indent=2, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise CameraFluxError(
+            f"Could not write Blender job file {job_path}: it contains values that are not valid finite JSON numbers."
+        ) from exc
+    try:
+        job_path.write_text(text, encoding="utf-8")
     except OSError as exc:
         if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
             raise CameraFluxError(
@@ -316,12 +366,21 @@ def run_blender(
 
 
 def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None:
-    """Export ``motion`` and static ``camera`` to an FBX file via Blender subprocess."""
+    """Export ``motion`` and ``camera`` (static or moving) to an FBX file via Blender subprocess."""
     out_path = Path(path)
     blender_exe = validate_blender_exe(blender)
     if not _SCRIPT_PATH.is_file():
         raise CameraFluxError(f"Blender export script not found: {_SCRIPT_PATH}.")
     _validate_camera(camera)
+    _validate_moving_camera(camera, motion)
+    try:
+        motion_fps = float(motion.fps)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CameraFluxError("Motion fps must be a positive finite number.") from exc
+    if not math.isfinite(motion_fps) or motion_fps <= 0.0:
+        raise CameraFluxError(
+            f"Motion fps must be a positive finite number (got {motion.fps!r})."
+        )
 
     ensure_parent_dir(out_path)
     tmp_fbx: Path | None = create_exclusive_temp(out_path, suffix=".fbx")
@@ -335,17 +394,26 @@ def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None
 
             write_bvh(motion, bvh_path)
 
+            camera_cfg: dict = {
+                "intrinsics": [[float(v) for v in row] for row in camera.intrinsics],
+                "rotation": [[float(v) for v in row] for row in camera.rotation],
+                "position": [float(v) for v in camera.position],
+                "moving": bool(camera.is_moving),
+            }
+            if camera.is_moving:
+                camera_cfg["rotations"] = [
+                    [[float(v) for v in row] for row in rotation] for rotation in camera.rotations
+                ]
+                camera_cfg["positions"] = [
+                    [float(v) for v in position] for position in camera.positions
+                ]
             job = {
                 "bvh_path": str(bvh_path),
                 "fbx_path": str(tmp_fbx),
                 "sentinel_path": str(sentinel_path),
-                "fps": float(motion.fps),
+                "fps": motion_fps,
                 "frame_count": int(len(motion.rotations)),
-                "camera": {
-                    "intrinsics": [[float(v) for v in row] for row in camera.intrinsics],
-                    "rotation": [[float(v) for v in row] for row in camera.rotation],
-                    "position": [float(v) for v in camera.position],
-                },
+                "camera": camera_cfg,
             }
             write_job_json(job_path, job)
             run_blender(

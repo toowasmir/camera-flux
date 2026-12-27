@@ -294,6 +294,25 @@ def test_plan_for_another_clip_only_warns(run, monkeypatch, tmp_path, capsys):
     assert log["edit"] == [] and (run.out / "motion.bvh").is_file()
 
 
+def test_scene_is_redetected_with_ai_contacts(run, monkeypatch):
+    import camera_flux.scene as scene_module
+
+    calls = []
+    real = scene_module.detect_scene
+
+    def spy(motion, evidence=None, intrinsics=None, *, ai_contacts=()):
+        calls.append(list(ai_contacts))
+        return real(motion, evidence, intrinsics, ai_contacts=ai_contacts)
+
+    monkeypatch.setattr(scene_module, "detect_scene", spy)
+    _fakes(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", Tty("y\n"))
+    assert run("--ai", "openai", "--request", "mirror") == 0
+    assert calls and calls[0] == []
+    assert any(len(contacts) == 1 for contacts in calls[1:])
+    assert (run.out / "scene.json").is_file()
+
+
 def test_quality_is_printed_and_sent_with_done(run, monkeypatch, capsys):
     _fakes(monkeypatch)
     assert run() == 0

@@ -193,7 +193,7 @@ def _install_standins(
     set_submod("project", fake_project)
 
     fake_quality = types.ModuleType("camera_flux.quality")
-    fake_quality.measure = lambda motion: types.SimpleNamespace(total=87.25)
+    fake_quality.measure = lambda motion, *, scene=None: types.SimpleNamespace(total=87.25)
     set_submod("quality", fake_quality)
 
     fake_models = types.ModuleType("camera_flux.models")

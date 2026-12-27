@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from camera_flux.types import Camera, CameraFluxError, Clip, Motion, joint_positions
+from camera_flux.types import Camera, CameraFluxError, Clip, Motion, Scene, joint_positions
 
 PREVIEW_MAX_HEIGHT = 900
 _PREVIEW_FOURCC = "vp09"
@@ -66,7 +66,9 @@ def preview_frame_size(width: int, height: int, *, max_height: int = PREVIEW_MAX
     return out_w, out_h
 
 
-def build_preview_motion(motion: Motion, camera: Camera, clip: Clip) -> dict[str, object]:
+def build_preview_motion(
+    motion: Motion, camera: Camera, clip: Clip, *, scene: Scene | None = None
+) -> dict[str, object]:
     """Build the compact JSON dict for ``.preview/preview.json``."""
     name_to_idx = {str(name): idx for idx, name in enumerate(motion.joint_names)}
     kept_src_indices: list[int] = []
@@ -94,25 +96,55 @@ def build_preview_motion(motion: Motion, camera: Camera, clip: Clip) -> dict[str
         for frame in world_pos
     ]
 
-    return {
+    camera_data: dict[str, object] = {
+        "K": [[float(v) for v in row] for row in camera.intrinsics],
+        "R": [[float(v) for v in row] for row in camera.rotation],
+        "t": [float(v) for v in camera.position],
+        "size": [int(clip.width), int(clip.height)],
+    }
+    frame_count = len(world_pos)
+    if (
+        camera.is_moving
+        and camera.rotations is not None
+        and camera.positions is not None
+        and len(camera.rotations) == frame_count
+        and len(camera.positions) == frame_count
+    ):
+        camera_data["Rs"] = [
+            [[round(float(v), 4) for v in row] for row in matrix] for matrix in camera.rotations
+        ]
+        camera_data["ts"] = [
+            [round(float(v), 3) for v in position] for position in camera.positions
+        ]
+
+    data: dict[str, object] = {
         "fps": float(motion.fps),
         "names": kept_names,
         "parents": parents,
         "frames": frames,
-        "camera": {
-            "K": [[float(v) for v in row] for row in camera.intrinsics],
-            "R": [[float(v) for v in row] for row in camera.rotation],
-            "t": [float(v) for v in camera.position],
-            "size": [int(clip.width), int(clip.height)],
-        },
+        "camera": camera_data,
     }
+    if scene is not None:
+        data["scene"] = [
+            {
+                "id": surface.id,
+                "kind": surface.kind,
+                "center": [round(float(v), 4) for v in surface.center],
+                "size": [round(float(v), 4) for v in surface.size],
+                "rotation": [[round(float(v), 4) for v in row] for row in surface.rotation],
+            }
+            for surface in scene.surfaces
+        ]
+    return data
 
 
-def write_preview_json(motion: Motion, camera: Camera, clip: Clip, path: Path) -> None:
+def write_preview_json(
+    motion: Motion, camera: Camera, clip: Clip, path: Path, scene: Scene | None = None
+) -> None:
     """Atomically write ``.preview/preview.json``."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = build_preview_motion(motion, camera, clip)
+    data = build_preview_motion(motion, camera, clip, scene=scene)
     tmp = path.parent / f".{path.stem}.{uuid.uuid4().hex[:8]}.tmp{path.suffix}"
     try:
         tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from ._shared import export_fbx
 from ._shared.retarget_core import CameraFluxError
@@ -33,12 +34,10 @@ def _check_numbers(blocks: set, name: str) -> None:
     arrays = [np.array(o.matrix_world) for o in blocks if isinstance(o, bpy.types.Object)]
     arrays += [np.array([b.head_local for b in a.bones]) for a in blocks if isinstance(a, bpy.types.Armature)]
     for action in (a for a in blocks if isinstance(a, bpy.types.Action)):
-        for layer in action.layers:
-            for strip in layer.strips:
-                for curve in (c for bag in strip.channelbags for c in bag.fcurves):
-                    values = np.empty(2 * len(curve.keyframe_points), dtype=np.float32)
-                    curve.keyframe_points.foreach_get("co", values)
-                    arrays.append(values)
+        for curve in export_fbx._iter_action_fcurves(action):
+            values = np.empty(2 * len(curve.keyframe_points), dtype=np.float32)
+            curve.keyframe_points.foreach_get("co", values)
+            arrays.append(values)
     if not all(np.all(np.abs(a) <= 1e8) for a in arrays):  # NaN fails too; 1e8 allows centimetres
         raise CameraFluxError(f"{name} is damaged: it holds values that are not usable numbers.")
 
@@ -51,6 +50,117 @@ def set_timeline(scene, fps: float, frames: int) -> None:
 
 def wants_settings(scene, choice: str) -> bool:
     return choice == "YES" or (choice == "AUTO" and len(scene.objects) == 0)
+
+
+_SCENE_COLORS = {
+    "floor": (0.42, 0.44, 0.47, 0.16),  # subtle studio grey
+    "fence": (0.72, 0.52, 0.28, 0.22),  # muted amber
+    "wall": (0.38, 0.46, 0.58, 0.20),  # muted slate
+    "step": (0.48, 0.56, 0.52, 0.22),  # muted sage/slate
+    "prop": (0.56, 0.48, 0.60, 0.22),  # muted mauve/slate
+}
+
+_BOX_FACES = ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (2, 3, 7, 6), (3, 0, 4, 7), (1, 2, 6, 5))
+
+
+_MAX_NAME_BYTES = 63  # Blender datablock name limit (63 UTF-8 bytes)
+_NAME_SEPARATORS = re.compile(r"[^\w.-]+", re.UNICODE)
+
+
+def _truncate_name(text: str, limit: int = _MAX_NAME_BYTES) -> str:
+    out = []
+    size = 0
+    for char in text:
+        width = len(char.encode("utf-8"))
+        if size + width > limit:
+            break
+        out.append(char)
+        size += width
+    return "".join(out)
+
+
+def _surface_name(surface_id: str, used: set[str] | None = None) -> str:
+    """Safe readable Blender name for any printable id, unique when ``used`` is given.
+
+    ``floor`` -> ``Scene_Floor``, ``fence_1`` -> ``Scene_Fence_1``,
+    ``wall:front/1`` -> ``Scene_Wall_Front_1``. Long ids are truncated to Blender's
+    63-byte datablock name limit and collisions get a numeric suffix.
+    """
+    cleaned = _NAME_SEPARATORS.sub("_", surface_id.strip())
+    words = []
+    for part in cleaned.split("_"):
+        if not part:
+            continue
+        if part[0].isalpha():
+            part = part[0].upper() + part[1:]
+        words.append(part)
+    name = _truncate_name("Scene_" + "_".join(words) if words else "Scene_Surface")
+    if used is None:
+        return name
+    candidate = name
+    index = 2
+    while candidate in used:
+        suffix = f"_{index}"
+        candidate = _truncate_name(name, _MAX_NAME_BYTES - len(suffix.encode("utf-8"))) + suffix
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _scene_material(kind: str, cache: dict) -> bpy.types.Material:
+    if kind in cache:
+        return cache[kind]
+    colour = _SCENE_COLORS.get(kind, (0.45, 0.48, 0.52, 0.20))
+    material = bpy.data.materials.new(f"Scene_{kind.title()}_Mat")
+    material.use_nodes = True
+    material.diffuse_color = colour
+    material.surface_render_method = "BLENDED"
+    tree = material.node_tree
+    if tree is not None:
+        bsdf = tree.nodes.get("Principled BSDF")
+        if bsdf is not None:
+            bsdf.inputs["Base Color"].default_value = colour
+            bsdf.inputs["Alpha"].default_value = colour[3]
+    cache[kind] = material
+    return material
+
+
+def _scene_proxy(collection, cfg: dict):
+    """Create proxy boxes for detected scene surfaces in a ``Scene`` sub-collection."""
+    surfaces = cfg.get("surfaces") or []
+    scene_collection = bpy.data.collections.new("Scene")
+    collection.children.link(scene_collection)
+    materials: dict = {}
+    used_names: set[str] = {obj.name for obj in bpy.data.objects}
+    to_blender = export_fbx._BLENDER_FROM_WORLD
+    for surface in surfaces:
+        sx, sy, sz = (float(v) for v in surface["size"])
+        hx, hy, hz = 0.5 * sx, 0.5 * sy, 0.5 * sz
+        corners = [
+            (-hx, -hy, -hz),
+            (hx, -hy, -hz),
+            (hx, hy, -hz),
+            (-hx, hy, -hz),
+            (-hx, -hy, hz),
+            (hx, -hy, hz),
+            (hx, hy, hz),
+            (-hx, hy, hz),
+        ]
+        name = _surface_name(surface["id"], used_names)
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(corners, [], list(_BOX_FACES))
+        mesh.materials.append(_scene_material(surface["kind"], materials))
+        mesh.update()
+
+        obj = bpy.data.objects.new(name, mesh)
+        obj.display_type = "WIRE"
+        rot_wl = Matrix([[float(v) for v in row] for row in surface["rotation"]])
+        center_w = Vector(tuple(float(v) for v in surface["center"]))
+        matrix = (to_blender @ rot_wl).to_4x4()
+        matrix.translation = to_blender @ center_w
+        scene_collection.objects.link(obj)
+        obj.matrix_world = matrix
+    return scene_collection
 
 
 def _load_video(video: str, warnings: list[str]):
@@ -81,6 +191,24 @@ def _movie_node(tree, path: Path, frames: int, offset: int, data: bool):
     user.frame_start, user.frame_duration, user.frame_offset = 1, frames, offset
     user.use_auto_refresh = True
     return node
+
+
+def _cutout_depth(cfg: dict, camera, hips) -> float:
+    """Median hip depth in front of each frame's own camera pose (world metres)."""
+    rotations = cfg.get("rotations")
+    positions = cfg.get("positions")
+    moving = bool(cfg.get("moving")) and bool(rotations) and bool(positions)
+    depths = []
+    for i, hip in enumerate(hips):
+        if moving:
+            index = min(i, len(rotations) - 1)
+            matrix = export_fbx._camera_matrix_blender(rotations[index], positions[index])
+        else:
+            matrix = camera.matrix_world
+        forward = matrix.to_3x3() @ Vector((0.0, 0.0, -1.0))
+        depths.append((Vector(hip) - matrix.translation).dot(forward))
+    depths.sort()
+    return max(depths[len(depths) // 2], 0.5)
 
 
 def _cutout_plane(collection, camera, cfg: dict, depth: float, video: Path, mask: Path, frames: int, offset: int):
@@ -164,7 +292,10 @@ def import_result(context, folder: str, *, edited: bool = False, video: str = ""
                 data = obj.data
                 bpy.data.objects.remove(obj)
                 bpy.data.cameras.remove(data)
-            camera = export_fbx._create_camera(scene, cfg)
+            if cfg.get("moving") and cfg.get("rotations") and cfg.get("positions"):
+                camera = export_fbx._create_camera(scene, cfg, frame_offset=1)
+            else:
+                camera = export_fbx._create_camera(scene, cfg)
         elif cameras:
             camera = cameras[0]
             warnings.append("There is no camera.json; the camera of the fbx file is used.")
@@ -176,6 +307,8 @@ def import_result(context, folder: str, *, edited: bool = False, video: str = ""
             for old in list(obj.users_collection):
                 old.objects.unlink(obj)
             collection.objects.link(obj)
+        if result.scene is not None:
+            _scene_proxy(collection, result.scene)
         view_layer.update()
 
         if camera is not None and clip is not None:
@@ -192,10 +325,8 @@ def import_result(context, folder: str, *, edited: bool = False, video: str = ""
             if not (cfg and clip and result.mask):
                 warnings.append("The cut-out plane needs camera.json, mask.mp4 and a video, so it was not made.")
             else:
-                forward = camera.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))
                 hips = motion.world_pos[:, motion.names.index("Hips")]
-                depths = sorted((Vector(p) - camera.matrix_world.translation).dot(forward) for p in hips)
-                depth = max(depths[len(depths) // 2], 0.5)
+                depth = _cutout_depth(cfg, camera, hips)
                 _cutout_plane(collection, camera, cfg, depth, Path(video), result.mask, frames, offset)
         completed = True
     finally:

@@ -63,6 +63,69 @@ def _run(tmp_path: Path, scenario: str) -> None:
     assert done.returncode == 0, done.stderr[-3000:]
 
 
+def test_figure_overlay_uses_moving_camera_and_draws_scene_surfaces(tmp_path):
+    shutil.copy(STATIC / "figure.js", tmp_path / "figure.js")
+    (tmp_path / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+    (tmp_path / "scenario.js").write_text(r"""
+import assert from "node:assert/strict";
+import { Figure } from "./figure.js";
+globalThis.devicePixelRatio = 1;
+const calls = [];
+const ctx = {
+  setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, stroke() {},
+  moveTo(x, y) { calls.push(["moveTo", x, y]); }, lineTo(x, y) { calls.push(["lineTo", x, y]); },
+};
+const canvas = { clientWidth: 200, clientHeight: 200, width: 0, height: 0, getContext: () => ctx };
+const figure = new Figure(canvas);
+const identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+const base = { fps: 1, names: ["Hips", "Spine"], parents: [-1, 0], frames: [[0, 0, 2, 0, 1, 2], [2, 0, 2, 2, 1, 2]],
+  camera: { K: [[100, 0, 100], [0, 100, 100], [0, 0, 1]], R: identity, t: [0, 0, 0], size: [100, 100] } };
+let seen = null; figure.body = (Q) => { seen = Q; };
+figure.load({ ...base, camera: { ...base.camera, Rs: [identity, identity], ts: [[0, 0, 0], [10, 0, 0]] } });
+figure.overlay(1, { x: 0, y: 0, w: 100, h: 100 }, 0);
+assert.ok(Math.abs(seen[0][0] + 300) < 1e-6 && Math.abs(seen[0][2] - 2) < 1e-6, "moving camera frame 1 is used");
+figure.load({ ...base, camera: { ...base.camera, Rs: [identity], ts: [[0, 0, 0]] } });
+figure.overlay(1, { x: 0, y: 0, w: 100, h: 100 }, 0);
+assert.ok(Math.abs(seen[0][0] - 200) < 1e-6 && Math.abs(seen[0][2] - 2) < 1e-6, "mismatched trajectory length falls back to static camera");
+calls.length = 0;
+figure.floor = () => {}; figure.shadow = () => {}; figure.body = () => {};
+const surface = (id, kind, center, size) => ({ id, kind, center, size, rotation: identity });
+figure.load({ ...base, camera: { ...base.camera, t: [0, 0, 5] }, scene: [
+  surface("floor", "floor", [0, 0, 0], [1, 0.05, 1]), surface("fence_1", "fence", [0, 1, 0], [2, 1.2, 0.12])] });
+figure.orbit(0);
+assert.equal(calls.filter((c) => c[0] === "moveTo").length, 12);
+assert.equal(calls.filter((c) => c[0] === "lineTo").length, 12);
+""", encoding="utf-8")
+    done = subprocess.run([NODE, "scenario.js"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stderr[-3000:]
+
+
+def test_figure_overlay_skips_joints_behind_the_camera(tmp_path):
+    shutil.copy(STATIC / "figure.js", tmp_path / "figure.js")
+    (tmp_path / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+    (tmp_path / "scenario.js").write_text(r"""
+import assert from "node:assert/strict";
+import { Figure } from "./figure.js";
+globalThis.devicePixelRatio = 1;
+const calls = [];
+const ctx = {
+  setTransform() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, stroke() {},
+  moveTo(x, y) { calls.push(x, y); }, lineTo(x, y) { calls.push(x, y); },
+};
+const canvas = { clientWidth: 300, clientHeight: 300, width: 0, height: 0, getContext: () => ctx };
+const figure = new Figure(canvas);
+const identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+figure.load({ fps: 1, names: ["Hips", "Spine", "Head"], parents: [-1, 0, 1],
+  frames: [[0, 0, -1, 0, 1, 2, 0, 1.6, 3]],
+  camera: { K: [[100, 0, 150], [0, 100, 150], [0, 0, 1]], R: identity, t: [0, 0, 0], size: [300, 300] } });
+figure.overlay(0, { x: 0, y: 0, w: 300, h: 300 }, 0);
+assert.ok(calls.length > 0, "the bone in front of the camera is still drawn");
+assert.ok(calls.every((v) => Number.isFinite(v) && Math.abs(v) < 1e5), "no NaN, Infinity or huge coordinates");
+""", encoding="utf-8")
+    done = subprocess.run([NODE, "scenario.js"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stderr[-3000:]
+
+
 def test_consent_follows_the_question_that_is_open(tmp_path):
     _run(tmp_path, r"""
 const question = (id) => ({ id, provider: "openai", label: "OpenAI", destination: "api.openai.com", sheets: 1, request: "wish " + id });

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.ndimage import distance_transform_edt, gaussian_filter1d, label, minimum_filter1d
 
 from camera_flux import quality
-from camera_flux.types import Evidence, Motion
+from camera_flux.types import Evidence, Motion, Scene
+
+_FOOT_JOINTS = ("LeftFoot", "RightFoot", "LeftToeBase", "RightToeBase")
+_HAND_JOINTS = ("LeftHand", "RightHand")
 
 SEEN = 0.5  # keypoint confidence
 RAMP = 8  # frames over which a correction fades out towards an unseen frame
@@ -20,6 +25,17 @@ def _gate(on: np.ndarray) -> np.ndarray:
     if on.all():
         return np.ones(len(on))
     ramp = np.clip(distance_transform_edt(on) / RAMP, 0, 1)
+    return ramp * ramp * (3 - 2 * ramp)
+
+
+def _contact_gate(on: np.ndarray) -> np.ndarray:
+    """1 everywhere ``on`` is True, fading smoothly to 0 over RAMP frames outside it."""
+    if on.all():
+        return np.ones(len(on))
+    if not on.any():
+        return np.zeros(len(on))
+    outside = distance_transform_edt(~on)
+    ramp = np.clip(1.0 - outside / RAMP, 0.0, 1.0)
     return ramp * ramp * (3 - 2 * ramp)
 
 
@@ -61,6 +77,83 @@ def _picture_speed(motion: Motion, positions: np.ndarray, evidence: Evidence, in
     speed = np.linalg.norm(moved, axis=1) * depth / intrinsics[0, 0] / seconds
     seen = (keypoints[first, 2] >= SEEN) & (keypoints[last, 2] >= SEEN)
     return np.where(seen, speed, np.inf)
+
+
+@dataclass(frozen=True)
+class _SceneTarget:
+    """One joint held on a non-floor scene surface during a contiguous span."""
+
+    joint: int
+    frames: np.ndarray  # clip frames, contiguous and end exclusive
+    target: np.ndarray  # (3,) world target for the joint
+    normal: np.ndarray  # (3,) outward surface normal
+    surface_kind: str
+    side: str  # "Left" or "Right"
+    hand: bool
+    plane_only: bool = False  # constrain height along normal only, not distance to target point
+
+
+def _side_of(joint: str) -> str:
+    if joint.startswith("Left"):
+        return "Left"
+    if joint.startswith("Right"):
+        return "Right"
+    return ""
+
+
+def _scene_targets(motion: Motion, scene: Scene | None) -> list[_SceneTarget]:
+    """Non-floor ``SceneContact`` spans as joint targets in world metres."""
+    if scene is None:
+        return []
+    names = [str(n) for n in motion.joint_names]
+    index = {n: i for i, n in enumerate(names)}
+    frames = len(motion.rotations)
+    floor = float(motion.rest_positions[:, 1].min())
+    out: list[_SceneTarget] = []
+    for contact in scene.contacts:
+        surface = scene.surface(contact.surface_id)
+        if surface is None or surface.kind == "floor":
+            continue
+        if contact.joint not in ("LeftFoot", "RightFoot", "LeftHand", "RightHand"):
+            continue
+        start, end = max(0, int(contact.start)), min(frames, int(contact.end))
+        if end <= start or contact.joint not in index:
+            continue
+        span = np.arange(start, end)
+        point = np.asarray(contact.point, dtype=np.float64)
+        normal = np.asarray(contact.normal, dtype=np.float64)
+        joints = [(contact.joint, False)]
+        # on an upward-facing surface the foot sole rests on the plane; the toe keeps its own
+        # horizontal place and only follows the surface height, never the ankle's x/z point
+        if normal[1] > 0.7 and contact.joint in ("LeftFoot", "RightFoot"):
+            toe = contact.joint[:-4] + "ToeBase"
+            if toe in index:
+                joints.append((toe, True))
+        for name, plane_only in joints:
+            j = index[name]
+            target = point.copy()
+            if normal[1] > 0.7 and name in _FOOT_JOINTS:
+                target = target + np.array([0.0, float(motion.rest_positions[j, 1] - floor), 0.0])
+            out.append(_SceneTarget(j, span, target, normal, surface.kind,
+                                    _side_of(contact.joint), contact.joint in _HAND_JOINTS, plane_only))
+    return out
+
+
+def _blocked_feet(motion: Motion, scene: Scene | None, frames: int) -> dict[str, np.ndarray] | None:
+    """Frames in which each foot has an active non-floor contact, so it must not be pulled to the floor."""
+    if scene is None:
+        return None
+    blocked = {"Left": np.zeros(frames, dtype=bool), "Right": np.zeros(frames, dtype=bool)}
+    for contact in scene.contacts:
+        surface = scene.surface(contact.surface_id)
+        if surface is None or surface.kind == "floor":
+            continue
+        if contact.joint not in ("LeftFoot", "RightFoot"):
+            continue
+        start, end = max(0, int(contact.start)), min(frames, int(contact.end))
+        if end > start:
+            blocked[_side_of(contact.joint)][start:end] = True
+    return blocked
 
 
 def _contacts(motion: Motion, positions: np.ndarray, evidence: Evidence,

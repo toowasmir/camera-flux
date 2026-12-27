@@ -12,7 +12,16 @@ import numpy as np
 import pytest
 
 from camera_flux import preview
-from camera_flux.types import Camera, Clip, Motion, default_intrinsics, joint_positions
+from camera_flux.types import (
+    Camera,
+    Clip,
+    Motion,
+    Scene,
+    SceneContact,
+    Surface,
+    default_intrinsics,
+    joint_positions,
+)
 
 
 def _make_soma_like_motion(frames: int = 5) -> Motion:
@@ -86,6 +95,47 @@ def test_preview_json_joints_ancestors_and_projection(tmp_path: Path) -> None:
         uv_prev = _project_points(K, R, t, prev_pts)
         uv_full = _project_points(cam.intrinsics, cam.rotation, cam.position, full_pts)
         assert np.allclose(uv_prev, uv_full, atol=1.5)  # 3-decimal rounding in metres
+
+
+def test_preview_json_moving_camera_and_scene(tmp_path: Path) -> None:
+    motion = _make_soma_like_motion(frames=4)
+    clip = Clip(tmp_path / "work.avi", 640, 360, 25.0, 4, tmp_path / "src.mp4", 640, 360)
+    angles = np.linspace(0.0, 0.3, 4)
+    rotations = np.tile(np.eye(3), (4, 1, 1))
+    rotations[:, 0, 0] = rotations[:, 2, 2] = np.cos(angles)
+    rotations[:, 0, 2] = np.sin(angles)
+    rotations[:, 2, 0] = -np.sin(angles)
+    positions = np.stack([0.1 * np.arange(4), np.full(4, 1.2), np.full(4, -3.0)], axis=-1)
+    cam = Camera(default_intrinsics(640, 360), rotations[0], positions[0],
+                 rotations=rotations, positions=positions)
+    floor = Surface("floor", "floor", np.array([0.0, -0.025, 0.0]), np.array([0.0, 1.0, 0.0]),
+                    np.array([4.0, 0.05, 4.0]), np.eye(3), 1.0)
+    step = Surface("step_1", "step", np.array([0.4, 0.15, 0.2]), np.array([0.0, 1.0, 0.0]),
+                   np.array([0.8, 0.3, 0.6]), np.eye(3), 0.8)
+    scene = Scene([floor, step], [SceneContact("RightFoot", 0, 2, "step_1", np.array([0.4, 0.3, 0.2]),
+                                               np.array([0.0, 1.0, 0.0]))])
+    out = tmp_path / ".preview" / "preview.json"
+    preview.write_preview_json(motion, cam, clip, out, scene=scene)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    camera = data["camera"]
+    assert len(camera["Rs"]) == 4 and len(camera["ts"]) == 4
+    assert np.allclose(camera["Rs"], rotations, atol=1e-4)
+    assert np.allclose(camera["ts"], positions, atol=1e-3)
+    assert np.allclose(camera["R"], rotations[0]) and np.allclose(camera["t"], positions[0])
+    assert [s["id"] for s in data["scene"]] == ["floor", "step_1"]
+    assert set(data["scene"][1]) == {"id", "kind", "center", "size", "rotation"}
+    assert data["scene"][1]["kind"] == "step"
+    assert np.allclose(data["scene"][1]["center"], [0.4, 0.15, 0.2])
+
+    # A trimmed/edited motion whose timeline length differs omits Rs/ts safely.
+    trimmed = _make_soma_like_motion(frames=3)
+    data = preview.build_preview_motion(trimmed, cam, clip)
+    assert "Rs" not in data["camera"] and "ts" not in data["camera"] and "scene" not in data
+
+    # A static camera keeps the old shape exactly.
+    static = Camera(default_intrinsics(640, 360), np.eye(3), np.array([0.0, 1.0, -3.0]))
+    data = preview.build_preview_motion(motion, static, clip)
+    assert set(data["camera"]) == {"K", "R", "t", "size"}
 
 
 def test_preview_video_side_by_side_and_size(tmp_path: Path) -> None:

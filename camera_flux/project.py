@@ -40,7 +40,8 @@ from camera_flux import fill, likeness, preview, quality
 from camera_flux.edit import Edit
 from camera_flux.export._io import write_error
 from camera_flux.fill import Contact, SpanVersions, Version
-from camera_flux.types import (ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult)
+from camera_flux.scene import scene_from_dict, scene_to_dict, write_scene_json
+from camera_flux.types import (ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult, Scene)
 
 FORMAT = 1
 PROJECT_DIR = ".project"
@@ -78,6 +79,7 @@ class Project:
     scores: dict = field(default_factory=dict)  # quality; likeness: {total, coverage} or None
     next_seed: int = 1  # for the next redo
     stale: bool = False  # loaded after an export that did not finish: export again
+    scene: Scene | None = None  # detected or provided scene geometry and contacts
 
     def motion(self) -> Motion:
         """The read motion with the chosen version of every layer."""
@@ -101,12 +103,13 @@ class Project:
 
 
 def create(folder: Path, clip: Clip, pose: PoseResult, *, layers=(), start: float = 0.0, edits=(),
-           contacts=(), summary: str = "", notes=()) -> Project:
+           contacts=(), summary: str = "", notes=(), scene: Scene | None = None) -> Project:
     """A new project from a run; ``layers`` are what ``make_versions`` gave. ``save`` or ``export`` writes it."""
     name = "".join("_" if c in '/\\:' or not c.isprintable() else c for c in Path(clip.source_path).name)[:255]
     project = Project(Path(folder), name or "video", clip.width, clip.height, float(clip.fps), clip.frame_count,
                       float(start), clip.frame_count / clip.fps, pose, list(layers), list(edits), list(contacts),
                       str(summary), [str(n) for n in notes])
+    project.scene = scene
     project.next_seed = _unused_seed(project)
     _rescore(project)
     return project
@@ -144,7 +147,8 @@ def _likeness(project: Project) -> likeness.Likeness | None:
 def _rescore(project: Project) -> None:
     made = _likeness(project)
     project.scores = {
-        "quality": _measured("quality", lambda: round(float(quality.measure(project.motion()).total), 1)),
+        "quality": _measured("quality", lambda: round(float(
+            quality.measure(project.motion(), scene=project.scene).total), 1)),
         "likeness": None if made is None else {"total": round(float(made.total), 1),
                                                "coverage": round(float(made.coverage), 3)},
     }
@@ -351,7 +355,10 @@ def _arrays(project: Project) -> dict[str, np.ndarray]:
     for prefix, part in (("motion", pose.motion), ("track", pose.track), ("camera", pose.camera),
                          ("evidence", pose.evidence)):
         if part is not None:
-            out.update({f"{prefix}.{f.name}": np.asarray(getattr(part, f.name)) for f in fields(part)})
+            for f in fields(part):
+                value = getattr(part, f.name)
+                if value is not None:
+                    out[f"{prefix}.{f.name}"] = np.asarray(value)
     if pose.confidence is not None:
         out["confidence"] = np.asarray(pose.confidence)
     for i, span in enumerate(project.layers):
@@ -382,6 +389,8 @@ def _stage_project(project: Project, stage: Path) -> tuple[tuple[Path, Path], st
         "scores": project.scores,
         "next_seed": project.next_seed,
     }
+    if project.scene is not None:
+        settings["scene"] = scene_to_dict(project.scene)
     try:
         with open(home / name, "xb") as out:
             np.savez_compressed(out, **_arrays(project))
@@ -423,6 +432,13 @@ def _drop_old_numbers(folder: Path, old: str | None, new: str) -> None:
             pass
 
 
+def _camera_for_motion(camera: Camera, motion: Motion) -> Camera:
+    """A static camera when an edited motion's frame count no longer matches a moving camera."""
+    if camera.is_moving and camera.rotations is not None and len(camera.rotations) != len(motion.rotations):
+        return Camera(camera.intrinsics, camera.rotation, camera.position)
+    return camera
+
+
 def export(project: Project, blender: Path | None, *, save: bool = False) -> list[Path]:
     """Writes motion.bvh/.fbx, the edited ones and, if there is a preview, preview.json and edited.json.
 
@@ -445,14 +461,29 @@ def export(project: Project, blender: Path | None, *, save: bool = False) -> lis
                 if what is not None and suffix == ".bvh":
                     writers.write_bvh(what, made := new / name)
                 elif what is not None and blender is not None:
-                    writers.write_fbx(what, project.pose.camera, made := new / name, blender)
+                    writers.write_fbx(what, _camera_for_motion(project.pose.camera, what),
+                                      made := new / name, blender)
                 changes.append((folder / name, made))
+        if project.scene is not None:
+            scene_path = folder / "scene.json"
+            current = None
+            try:
+                current = json.loads(scene_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                current = None
+            if current != scene_to_dict(project.scene):
+                made = new / "scene.json"
+                write_scene_json(project.scene, made)
+                changes.append((scene_path, made))
+        else:
+            changes.append((folder / "scene.json", None))
         shown = folder / ".preview"
         if (shown / "preview.json").is_file():
             for name, what in (("preview.json", motion), ("edited.json", edited)):
                 made = None
                 if what is not None:
-                    preview.write_preview_json(what, project.pose.camera, project, made := new / name)
+                    preview.write_preview_json(what, project.pose.camera, project, made := new / name,
+                                               scene=project.scene)
                 changes.append((shown / name, made))
         written = [target for target, made in changes if made is not None]
         mark = stage.parent / _MARK
@@ -539,8 +570,16 @@ def _pose(arrays: dict, frames: int, fps: float) -> PoseResult:
                     _take(arrays, "motion.root_positions", (frames, 3)))
     track = ActorTrack(_take(arrays, "track.boxes", (frames, 4), "fiu"),
                        _take(arrays, "track.visible", (frames,), "b"))
-    camera = Camera(_take(arrays, "camera.intrinsics", (3, 3)), _rotations(arrays, "camera.rotation", ()),
-                    _take(arrays, "camera.position", (3,)))
+    intrinsics = _take(arrays, "camera.intrinsics", (3, 3))
+    rotation = _rotations(arrays, "camera.rotation", ())
+    position = _take(arrays, "camera.position", (3,))
+    if "camera.rotations" in arrays or "camera.positions" in arrays:
+        _require("camera.rotations" in arrays and "camera.positions" in arrays, "camera trajectory")
+        rotations = _rotations(arrays, "camera.rotations", (frames,))
+        positions = _take(arrays, "camera.positions", (frames, 3))
+        camera = Camera(intrinsics, rotation, position, rotations=rotations, positions=positions)
+    else:
+        camera = Camera(intrinsics, rotation, position)
     confidence = evidence = None
     if "confidence" in arrays:
         confidence = _take(arrays, "confidence", (frames, joints), limit=1.001)
@@ -576,8 +615,9 @@ def _layers(data: object, arrays: dict, frames: int, joints: int) -> list[SpanVe
 def _parse(folder: Path, data: dict) -> Project:
     from camera_flux.understand.plan import plan_from_dict
 
-    data = _keys(data, "settings", "format", "data", "clip", "layers", "edits", "contacts", "summary", "notes",
-                 "scores", "next_seed")
+    required = ("format", "data", "clip", "layers", "edits", "contacts", "summary", "notes",
+                "scores", "next_seed")
+    _require(isinstance(data, dict) and set(required) <= set(data) <= set(required) | {"scene"}, "settings")
     clip = _keys(data["clip"], "clip", "name", "width", "height", "fps", "frame_count", "start", "duration")
     name = clip["name"]
     _require(isinstance(name, str) and 0 < len(name) <= 255 and name.isprintable()
@@ -610,6 +650,7 @@ def _parse(folder: Path, data: dict) -> Project:
         elif value is not None:
             scores[key] = _float(value, "score")
 
+    scene = scene_from_dict(data["scene"]) if "scene" in data else None
     path = folder / PROJECT_DIR / data["data"]
     _require(isinstance(data["data"], str) and _DATA_NAME.fullmatch(data["data"]), "data name")
     arrays = _read_numbers(path)
@@ -619,7 +660,7 @@ def _parse(folder: Path, data: dict) -> Project:
     return Project(folder, name, _int(clip["width"], "width", 1, 32768), _int(clip["height"], "height", 1, 32768),
                    fps, frames, _float(clip["start"], "start", 0), _float(clip["duration"], "duration", 0), pose,
                    layers, plan.edits, plan.contacts, plan.summary, plan.notes, scores,
-                   _int(data["next_seed"], "next seed", 0, 2**62))
+                   _int(data["next_seed"], "next seed", 0, 2**62), scene=scene)
 
 
 def _load(folder: Path) -> Project:

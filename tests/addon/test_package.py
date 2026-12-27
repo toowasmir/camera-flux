@@ -2,11 +2,12 @@ import hashlib
 import zipfile
 
 from build_addon import build
+from camera_flux import __version__
 
 
 def test_build_is_deterministic(addon_zip, tmp_path):
     second = build(tmp_path)
-    assert second.name == addon_zip.name == "camera_flux-0.4.0.zip"
+    assert second.name == addon_zip.name == f"camera_flux-{__version__}.zip"
     assert hashlib.sha256(second.read_bytes()).digest() == hashlib.sha256(addon_zip.read_bytes()).digest()
 
 

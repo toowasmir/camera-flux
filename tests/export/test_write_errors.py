@@ -203,3 +203,48 @@ def test_write_fbx_passes_offline_mode_to_blender(
     write_fbx(motion, _make_camera(), fbx_path, fake_blender)
     assert "--offline-mode" in seen_cmd
 
+
+def test_write_fbx_job_includes_moving_camera_trajectory(
+    tmp_path: Path, motion: Motion, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from camera_flux.export import blender_runner
+
+    fake_blender = _fake_blender(tmp_path)
+    fbx_path = tmp_path / "out" / "motion.fbx"
+    frames = len(motion.rotations)
+    rotations = np.tile(np.eye(3, dtype=np.float64), (frames, 1, 1))
+    for i in range(frames):
+        rotations[i] = rotations[i] @ np.array(
+            [[np.cos(0.1 * i), 0.0, np.sin(0.1 * i)], [0.0, 1.0, 0.0], [-np.sin(0.1 * i), 0.0, np.cos(0.1 * i)]]
+        )
+    positions = np.array([[0.05 * i, 1.2, -4.0] for i in range(frames)], dtype=np.float64)
+    camera = Camera(
+        intrinsics=default_intrinsics(640, 480),
+        rotation=rotations[0],
+        position=positions[0],
+        rotations=rotations,
+        positions=positions,
+    )
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        job = json.loads(Path(cmd[-1]).read_text(encoding="utf-8"))
+        captured.update(job["camera"])
+        Path(job["fbx_path"]).write_bytes(b"fake-fbx")
+        Path(job["sentinel_path"]).write_text("OK", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(blender_runner.subprocess, "run", fake_run)
+    write_fbx(motion, camera, fbx_path, fake_blender)
+    assert captured["moving"] is True
+    np.testing.assert_allclose(captured["rotations"], rotations)
+    np.testing.assert_allclose(captured["positions"], positions)
+
+    # Static camera job keeps moving=False and omits the trajectory arrays.
+    captured.clear()
+    write_fbx(motion, _make_camera(), tmp_path / "out" / "static.fbx", fake_blender)
+    assert captured["moving"] is False
+    assert "rotations" not in captured and "positions" not in captured
+

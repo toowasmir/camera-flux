@@ -35,6 +35,7 @@ MIN_FREE_VRAM_BYTES = 6 * 1024**3  # 6 GiB free GPU memory minimum
 OUTPUT_FILENAMES = (
     "motion.bvh",
     "camera.json",
+    "scene.json",
     "motion.fbx",
     "mask.mp4",
     "plan.json",
@@ -201,6 +202,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not let the motion model fill in legs that the picture did not show.",
     )
+    parser.add_argument(
+        "--no-scene",
+        action="store_true",
+        help="Do not detect scene surfaces; use the floor only.",
+    )
+    parser.add_argument(
+        "--scene",
+        type=Path,
+        default=None,
+        help="Use this scene.json instead of detecting the scene.",
+    )
     parser.add_argument("--request", default=None, help="What should be different (needs --ai).")
     parser.add_argument(
         "--ai",
@@ -275,6 +287,8 @@ def _is_same_file(first: Path, second: Path) -> bool:
 def _check_inputs(args: argparse.Namespace) -> tuple[Path, Path]:
     from camera_flux.types import CameraFluxError
 
+    if getattr(args, "scene", None) is not None and getattr(args, "no_scene", False):
+        raise CameraFluxError("Use either --scene (a scene.json file) or --no-scene, not both.")
     source = Path(args.video)
     if not source.exists():
         raise CameraFluxError(f"Input video not found: {source}. Check the path and try again.")
@@ -845,7 +859,7 @@ def _prepare_clip(args: argparse.Namespace, source: Path, work_dir: Path, emitte
     return clip
 
 
-def _refine(args: argparse.Namespace, pose_result, warn):
+def _refine(args: argparse.Namespace, pose_result, scene, warn):
     """``pose_result`` with its motion corrected against what the picture showed."""
     evidence = getattr(pose_result, "evidence", None)
     if args.no_refine or evidence is None:
@@ -857,13 +871,34 @@ def _refine(args: argparse.Namespace, pose_result, warn):
             warn(f"The motion could not be checked against the video ({_log_failure(exc)}). Keeping it as it was read.")
         return pose_result  # not part of this copy
     try:
-        result = refine.refine(pose_result.motion, evidence, pose_result.camera.intrinsics)
+        result = refine.refine(pose_result.motion, evidence, pose_result.camera.intrinsics, scene=scene)
         refined = copy.copy(pose_result)
         refined.motion = result.motion
     except Exception as exc:
         warn(f"The motion could not be checked against the video ({_log_failure(exc)}). Keeping it as it was read.")
         return pose_result
     return refined
+
+
+def _detect_scene(pose_result, ai_contacts, warn, *, keep_previous: bool = False):
+    """Detect the scene; an unexpected failure is a warning and falls back to no scene."""
+    try:
+        from camera_flux import scene as scene_module
+
+        movement = scene_module.detect_scene(
+            pose_result.motion,
+            getattr(pose_result, "evidence", None),
+            pose_result.camera.intrinsics,
+            ai_contacts=ai_contacts,
+        )
+        return movement
+    except Exception as exc:
+        if keep_previous:
+            warn(f"Scene detection with the plan contacts could not be done ({_log_failure(exc)}). "
+                 "Continuing with the scene detected before.")
+        else:
+            warn(f"Scene detection could not be done ({_log_failure(exc)}). Continuing with floor only.")
+        return None
 
 
 def _make_plan(args: argparse.Namespace, provider, plan_data, clip, pose_result, output_dir: Path, emitter, warn):
@@ -921,7 +956,7 @@ def _with_layers(motion, layers):
     return dataclasses.replace(motion, rotations=rotations, root_positions=root)
 
 
-def _new_project(args: argparse.Namespace, output_dir: Path, clip, pose_result, layers, plan, warn):
+def _new_project(args: argparse.Namespace, output_dir: Path, clip, pose_result, layers, plan, scene, warn):
     """Save the project before anything else is written. Returns ``(project or None, motion)``."""
     old = output_dir / PROJECT_DIRNAME
     if old.exists():  # an earlier run's must not stay
@@ -932,7 +967,7 @@ def _new_project(args: argparse.Namespace, output_dir: Path, clip, pose_result, 
 
         said = {} if plan is None else {"contacts": plan.contacts, "summary": plan.summary, "notes": plan.notes}
         project = create(
-            output_dir, clip, pose_result, layers=layers, start=args.start,
+            output_dir, clip, pose_result, layers=layers, start=args.start, scene=scene,
             **{"contacts": (), "summary": "", "notes": (), **said},
         )
         motion = project.motion()
@@ -958,7 +993,8 @@ def _report_filled(layers, fps: float, emitter: _JsonEmitter | None) -> None:
     _safe_write(f"      The legs were hidden and made by the AI at: {times}")
 
 
-def _estimate(args: argparse.Namespace, provider, plan_data, clip, work_dir: Path, output_dir: Path, emitter, warn):
+def _estimate(args: argparse.Namespace, provider, plan_data, clip, work_dir: Path, output_dir: Path, emitter, warn,
+              fixed_scene=None):
     """Stage 2: read the motion, check it against the video, fill hidden parts, save the project."""
     import camera_flux.pose as pose
 
@@ -974,13 +1010,34 @@ def _estimate(args: argparse.Namespace, provider, plan_data, clip, work_dir: Pat
         pose_result = pose.estimate_motion(
             clip, work_dir, _DEFAULT_WEIGHTS_DIR, camera_mode=camera_mode, focal_px=focal_px
         )
-    pose_result = _refine(args, pose_result, warn)
+    auto_scene = fixed_scene is None and not getattr(args, "no_scene", False)
+    scene = fixed_scene
+    if auto_scene:
+        scene = _detect_scene(pose_result, (), warn)
+    pose_result = _refine(args, pose_result, scene, warn)
     plan, saved_plan = _make_plan(args, provider, plan_data, clip, pose_result, output_dir, emitter, warn)
+    if auto_scene and plan is not None and getattr(plan, "contacts", None):
+        updated = _detect_scene(pose_result, plan.contacts, warn, keep_previous=scene is not None)
+        if updated is not None:
+            scene = updated
     layers = _make_layers(args, clip, pose_result, plan, warn)
-    project, motion = _new_project(args, output_dir, clip, pose_result, layers, plan, warn)
+    project, motion = _new_project(args, output_dir, clip, pose_result, layers, plan, scene, warn)
     _report_filled(layers, clip.fps, emitter)
     _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
-    return pose_result, motion, plan, saved_plan, project
+    return pose_result, motion, plan, saved_plan, project, scene
+
+
+def _camera_for_motion(camera, motion):
+    """A static camera when an edited motion's frame count no longer matches a moving camera."""
+    if (
+        getattr(camera, "is_moving", False)
+        and camera.rotations is not None
+        and len(camera.rotations) != len(motion.rotations)
+    ):
+        from camera_flux.types import Camera
+
+        return Camera(camera.intrinsics, camera.rotation, camera.position)
+    return camera
 
 
 def _write_edited(args, motion, camera, plan, project, output_dir, blender, written, state, warn):
@@ -996,7 +1053,7 @@ def _write_edited(args, motion, camera, plan, project, output_dir, blender, writ
         state["edited_frames"] = len(edited.rotations)
         if blender is not None:
             edited_fbx = output_dir / "motion_edited.fbx"
-            export.write_fbx(edited, camera, edited_fbx, blender)
+            export.write_fbx(edited, _camera_for_motion(camera, edited), edited_fbx, blender)
             written.append(edited_fbx)
     except Exception as exc:
         warn(f"Your changes could not be applied ({_log_failure(exc)}). The unchanged motion files are complete.")
@@ -1010,17 +1067,18 @@ def _write_edited(args, motion, camera, plan, project, output_dir, blender, writ
     return edited
 
 
-def _write_preview_motion(motion, camera, clip, path: Path, warn) -> None:
+def _write_preview_motion(motion, camera, clip, path: Path, warn, scene=None) -> None:
     try:
         import camera_flux.preview as preview
 
-        preview.write_preview_json(motion, camera, clip, path)
+        preview.write_preview_json(motion, camera, clip, path, scene=scene)
     except Exception as exc:
         warn(f"Preview motion could not be written: {exc}")
 
 
 def _write_animation(
-    args, clip, pose_result, motion, plan, saved_plan, project, output_dir, blender, written, state, emitter, warn
+    args, clip, pose_result, motion, plan, saved_plan, project, scene, output_dir, blender, written, state,
+    emitter, warn
 ) -> str | None:
     """Stage 3. Written before the matte starts so a matte failure cannot lose them.
 
@@ -1042,6 +1100,16 @@ def _write_animation(
     cam_path = output_dir / "camera.json"
     export.write_camera_json(pose_result.camera, clip, cam_path)
     written.append(cam_path)
+
+    if scene is not None:
+        try:
+            from camera_flux.scene import write_scene_json
+
+            scene_path = output_dir / "scene.json"
+            write_scene_json(scene, scene_path)
+            written.append(scene_path)
+        except Exception as exc:
+            warn(f"scene.json could not be written ({_log_failure(exc)}).")
 
     if blender is not None:
         fbx_path = output_dir / "motion.fbx"
@@ -1068,10 +1136,10 @@ def _write_animation(
         )
 
     if args.preview:
-        _write_preview_motion(motion, pose_result.camera, clip, preview_dir / "preview.json", warn)
+        _write_preview_motion(motion, pose_result.camera, clip, preview_dir / "preview.json", warn, scene=scene)
         (preview_dir / "edited.json").unlink(missing_ok=True)
         if edited is not None:
-            _write_preview_motion(edited, pose_result.camera, clip, preview_dir / "edited.json", warn)
+            _write_preview_motion(edited, pose_result.camera, clip, preview_dir / "edited.json", warn, scene=scene)
     _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
     return fbx_error
 
@@ -1153,11 +1221,11 @@ def _write_matte(args, clip, track, output_dir: Path, written, emitter, warn) ->
     _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
 
 
-def _report_scores(motion, pose_result, state: dict[str, object], warn) -> None:
+def _report_scores(motion, pose_result, state: dict[str, object], warn, scene=None) -> None:
     try:
         from camera_flux import quality
 
-        state["quality"] = round(float(quality.measure(motion).total), 1)
+        state["quality"] = round(float(quality.measure(motion, scene=scene).total), 1)
     except Exception as exc:
         warn(f"The motion could not be scored: {_log_failure(exc)}")
     else:
@@ -1206,6 +1274,11 @@ def _run_pipeline(
 
     provider = _check_ai_args(args, emitter)
     plan_data = _read_plan_file(args.plan) if args.plan is not None else None
+    fixed_scene = None
+    if getattr(args, "scene", None) is not None:
+        from camera_flux.scene import read_scene_json
+
+        fixed_scene = read_scene_json(args.scene)
 
     video_info = _probe_video(source)
     _check_gpu()
@@ -1216,18 +1289,18 @@ def _run_pipeline(
     work_dir = Path(tempfile.mkdtemp(prefix=".work-", dir=output_dir))
     try:
         clip = _prepare_clip(args, source, work_dir, emitter)
-        pose_result, motion, plan, saved_plan, project = _estimate(
-            args, provider, plan_data, clip, work_dir, output_dir, emitter, warn
+        pose_result, motion, plan, saved_plan, project, scene = _estimate(
+            args, provider, plan_data, clip, work_dir, output_dir, emitter, warn, fixed_scene=fixed_scene
         )
         fbx_error = _write_animation(
-            args, clip, pose_result, motion, plan, saved_plan, project, output_dir, blender, written,
+            args, clip, pose_result, motion, plan, saved_plan, project, scene, output_dir, blender, written,
             state, emitter, warn,
         )
         _write_matte(args, clip, pose_result.track, output_dir, written, emitter, warn)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    _report_scores(motion, pose_result, state, warn)
+    _report_scores(motion, pose_result, state, warn, scene=scene)
 
     _safe_write(f"\nFinished in {_format_elapsed(time.monotonic() - total_start)}. Files written:")
     for path in written:

@@ -952,18 +952,14 @@ def _run_pipeline(
         transl_30_corr = transl_30_final
         diagnostics["flight_alpha_30"] = flight_alpha
 
-        # One static camera is exported, also when the real one moved.
+        # The representative (frame 0) pose is used for the static fit diagnostics;
+        # a moving camera gets its full trajectory on the clip timeline below.
         cam_pos = np.median(cam_path, axis=0)
         camera = Camera(
             intrinsics=np.asarray(intrinsics_np, dtype=np.float64),
             rotation=mean_rotation(r_wc) if moving else r_wc[0],
             position=cam_pos,
         )
-        if moving:
-            _warn(
-                "The camera moved in this video. The exported camera does not move, "
-                "so it does not match the picture."
-            )
         turn = np.swapaxes(r_wc, -1, -2) @ camera.rotation
         rel_deg = np.degrees(Rotation.from_matrix(turn).magnitude())
         pos_err = np.linalg.norm((cam_path if moving else delta_cam) - cam_pos, axis=-1) * 1000.0
@@ -1031,6 +1027,16 @@ def _run_pipeline(
             root_positions=resample_positions(motion_30.root_positions, sample_pos),
         )
         motion, camera, origin_offset = _shift_world_origin(motion, camera)
+        if moving:
+            cam_rot = resample_rotations(r_wc, sample_pos)
+            cam_at = resample_positions(cam_path, sample_pos) - origin_offset
+            camera = Camera(
+                intrinsics=camera.intrinsics,
+                rotation=cam_rot[0],
+                position=cam_at[0],
+                rotations=cam_rot,
+                positions=cam_at,
+            )
         joints_world_shifted = joints_world_corr - origin_offset[None, None, :]
         motion_30_shifted = Motion(
             fps=motion_30.fps,
@@ -1057,13 +1063,12 @@ def _run_pipeline(
         evidence = None
         clip_keypoints = _clip_keypoints(*seen_args)
         if clip_keypoints is not None:
-            if moving:  # the real camera, not the one static camera that is exported
-                cam_rot = resample_rotations(r_wc, sample_pos)
-                cam_at = resample_positions(cam_path, sample_pos) - origin_offset
+            if moving:
+                evidence_rot, evidence_at = cam_rot, cam_at
             else:
-                cam_rot = np.tile(camera.rotation, (clip.frame_count, 1, 1))
-                cam_at = np.tile(camera.position, (clip.frame_count, 1))
-            evidence = Evidence(clip_keypoints, cam_rot, cam_at)
+                evidence_rot = np.tile(camera.rotation, (clip.frame_count, 1, 1))
+                evidence_at = np.tile(camera.position, (clip.frame_count, 1))
+            evidence = Evidence(clip_keypoints, evidence_rot, evidence_at)
 
         diagnostics["world_origin_offset"] = origin_offset
         diagnostics["motion_30"] = motion_30_shifted
@@ -1094,9 +1099,10 @@ def estimate_motion(
     camera_mode: Literal["auto", "static", "background"] = "auto",
     focal_px: float | None = None,
 ) -> PoseResult:
-    """Estimate 77-joint SOMA motion, actor track and static camera from ``clip``.
+    """Estimate 77-joint SOMA motion, actor track and camera from ``clip``.
 
-    ``"auto"`` looks at the background to decide whether the camera moved.
+    ``"auto"`` looks at the background to decide whether the camera moved. A moving camera
+    carries its per-frame trajectory on the clip timeline.
     """
     result, _ = _run_pipeline(
         clip,

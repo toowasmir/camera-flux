@@ -9,7 +9,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from camera_flux.leg_ik import solve_leg
-from camera_flux.types import Evidence, Motion, default_intrinsics, joint_positions
+from camera_flux.types import Evidence, Motion, Scene, SceneContact, Surface, default_intrinsics, joint_positions
 
 from camera_flux import likeness, quality
 from camera_flux.refine import refine
@@ -358,3 +358,196 @@ def test_implausible_keypoints_do_not_drag_the_legs_along():
     evidence.keypoints[:20, LEGS, 0] += 120
     result = quick(start, evidence)
     assert error(result.motion, truth, LEGS) < error(start, truth, LEGS)
+
+
+def hand_on_fence(count=60):
+    """A standing actor with a still right hand on a fence, starting with a drifting hand."""
+    root, ankles = standing(count)
+    truth = make(root, ankles)
+    rotations = truth.rotations.copy()
+    rotations[:, j("RightArm")] = np.eye(3)
+    rotations[:, j("RightForeArm")] = np.eye(3)
+    truth = replace(truth, rotations=rotations)
+    hand = joint_positions(truth)[:, j("RightHand")]
+    point = hand[15:45].mean(0)
+    normal = np.array([0.0, 0.0, 1.0])
+    fence = Surface("fence_1", "fence", point, normal, np.array([1.5, 1.2, 0.1]), np.eye(3))
+    scene = Scene([fence], [SceneContact("RightHand", 15, 45, "fence_1", point, normal)])
+    evidence = film(truth, noise_px=1.0)
+    for name in ("RightArm", "RightForeArm"):  # arm keypoint flicker must not freeze the arm
+        evidence.keypoints[15:45, j(name), 2] = 0.1
+    rotations = truth.rotations.copy()
+    time = np.arange(count) / FPS
+    for t in range(count):
+        rotations[t, j("RightArm")] = euler("y", 10 * np.sin(2 * np.pi * time[t] * 1.1) + 5) @ rotations[t, j("RightArm")]
+        rotations[t, j("RightForeArm")] = (
+            euler("x", 12 * np.sin(2 * np.pi * time[t] * 1.3) + 5) @ rotations[t, j("RightForeArm")])
+    return replace(truth, rotations=rotations), evidence, scene, point, truth
+
+
+def test_hand_on_fence_contact_pulls_the_hand_and_stops_slide():
+    start, evidence, scene, point, _ = hand_on_fence()
+    result = refine(start, evidence, K, rounds=2, scene=scene)
+    span = slice(15, 45)
+
+    def gap(motion):
+        return np.linalg.norm(joint_positions(motion)[span, j("RightHand")] - point, axis=1).mean()
+
+    def slide(motion):
+        return np.linalg.norm(np.diff(joint_positions(motion)[span, j("RightHand")], axis=0), axis=1).mean()
+
+    assert result.rounds >= 1
+    assert gap(result.motion) < 0.4 * gap(start)
+    assert slide(result.motion) < 0.5 * slide(start)
+    assert result.after.total >= result.before.total - 0.5
+    q = quality.measure(result.motion, scene=scene)
+    assert q.total >= quality.measure(start, scene=scene).total - 1
+    assert q.total > 95 and q.pop_deg_s2 < 2000
+
+
+def test_contact_gate_covers_boundaries_and_one_frame_contacts():
+    from camera_flux.refine._feet import _contact_gate
+
+    span = np.zeros(20, dtype=bool)
+    span[5:12] = True
+    gate = _contact_gate(span)
+    assert np.all(gate[5:12] == 1.0)
+    assert gate[4] < 1.0 and gate[12] < 1.0
+    assert np.all(np.diff(gate[:5]) >= 0) and np.all(np.diff(gate[11:]) <= 0)
+    one = np.zeros(10, dtype=bool)
+    one[4] = True
+    assert _contact_gate(one)[4] == 1.0
+    assert np.all(_contact_gate(one)[[3, 5]] < 1.0)
+
+    start, evidence, scene, point, truth = hand_on_fence()
+    for name in ("RightShoulder", "RightArm", "RightForeArm", "RightHand"):
+        evidence.keypoints[15, j(name), 2] = 0.05
+        evidence.keypoints[44, j(name), 2] = 0.05
+    result = refine(start, evidence, K, rounds=2, scene=scene)
+    after = joint_positions(result.motion)[:, j("RightHand")]
+    assert np.linalg.norm(after[15] - point) < 0.01
+    assert np.linalg.norm(after[44] - point) < 0.01
+
+    evidence = film(truth, noise_px=1.0)
+    one_frame = Scene(scene.surfaces, [SceneContact("RightHand", 30, 31, "fence_1", point, np.array([0.0, 0.0, 1.0]))])
+    for name in ("RightShoulder", "RightArm", "RightForeArm", "RightHand"):
+        evidence.keypoints[30, j(name), 2] = 0.05
+    start_gap = np.linalg.norm(joint_positions(start)[30, j("RightHand")] - point)
+    one_result = refine(start, evidence, K, rounds=2, scene=one_frame)
+    assert one_result.rounds >= 1
+    after_one = joint_positions(one_result.motion)[30, j("RightHand")]
+    assert np.linalg.norm(after_one - point) < 0.5 * start_gap
+
+
+def elevated_step(count=60):
+    root, ankles = standing(count)
+    ankles[:, 0, 1] = 0.4  # left sole 31 cm above the floor
+    truth = make(root, ankles)
+    foot = joint_positions(truth)[:, j("LeftFoot")]
+    floor = float(REST[:, 1].min())
+    top = float(foot[15:45, 1].mean() - (REST[j("LeftFoot"), 1] - floor))
+    point = np.array([foot[15:45, 0].mean(), top, foot[15:45, 2].mean()])
+    normal = np.array([0.0, 1.0, 0.0])
+    step = Surface("step_1", "step", point - [0.0, 0.15, 0.0], normal, np.array([1.0, 0.3, 1.0]), np.eye(3))
+    scene = Scene([step], [SceneContact("LeftFoot", 15, 45, "step_1", point, normal)])
+    evidence = film(truth, noise_px=1.0)
+    rotations = truth.rotations.copy()
+    time = np.arange(count) / FPS
+    for t in range(count):
+        rotations[t, j("LeftLeg")] = euler("x", 6 * np.sin(2 * np.pi * time[t] * 1.2) + 3) @ rotations[t, j("LeftLeg")]
+        rotations[t, j("LeftShin")] = euler("y", 5 * np.sin(2 * np.pi * time[t] * 1.5)) @ rotations[t, j("LeftShin")]
+    return truth, replace(truth, rotations=rotations), evidence, scene, point, normal
+
+
+def test_elevated_foot_contact_is_not_pulled_to_the_floor():
+    truth, start, evidence, scene, point, normal = elevated_step()
+    result = refine(start, evidence, K, rounds=2, scene=scene)
+    span = slice(15, 45)
+    before = joint_positions(start)[span, j("LeftFoot")]
+    after = joint_positions(result.motion)[span, j("LeftFoot")]
+    assert result.rounds >= 1
+    assert after[:, 1].mean() > 0.30  # still on the elevated step, not y = 0
+    assert abs(after[:, 1].mean() - 0.4) < 0.06
+    slide_before = np.linalg.norm(np.diff(before, axis=0), axis=1).mean()
+    slide_after = np.linalg.norm(np.diff(after, axis=0), axis=1).mean()
+    assert slide_after < 0.5 * slide_before
+    q = quality.measure(result.motion, scene=scene)
+    assert q.total >= quality.measure(start, scene=scene).total - 1
+    assert q.sinking_cm < 1
+
+
+def test_elevated_foot_contact_keeps_foot_pitch_and_plane_height():
+    truth, start, evidence, scene, point, normal = elevated_step()
+    result = refine(start, evidence, K, rounds=2, scene=scene)
+    floor = float(REST[:, 1].min())
+    target = point + [0.0, REST[j("LeftFoot"), 1] - floor, 0.0]
+    toe_target = point + [0.0, REST[j("LeftToeBase"), 1] - floor, 0.0]
+    span = slice(15, 45)
+
+    def metrics(motion):
+        pos = joint_positions(motion)
+        foot, toe = pos[span, j("LeftFoot")], pos[span, j("LeftToeBase")]
+        gap = np.linalg.norm(foot - target, axis=1).mean()
+        plane = np.abs((toe - toe_target) @ normal).mean()
+        vec = toe - foot
+        pitch = np.degrees(np.arctan2(vec[:, 1], np.linalg.norm(vec[:, [0, 2]], axis=1))).mean()
+        return gap, plane, pitch
+
+    foot_before, toe_before, pitch_before = metrics(start)
+    foot_after, toe_after, pitch_after = metrics(result.motion)
+    truth_pitch = metrics(truth)[2]
+    assert result.rounds >= 1
+    assert foot_after < 0.5 * foot_before
+    assert toe_after < 0.5 * toe_before
+    assert abs(pitch_after - truth_pitch) < abs(pitch_before - truth_pitch)
+    assert abs(pitch_after - truth_pitch) < 1.0
+
+
+def test_elevated_foot_contact_opens_leg_gate_with_low_leg_keypoints():
+    truth, start, evidence, scene, point, normal = elevated_step()
+    for name in ("LeftLeg", "LeftShin", "LeftFoot", "LeftToeBase"):
+        evidence.keypoints[15:45, j(name), 2] = 0.05
+    result = refine(start, evidence, K, rounds=2, scene=scene)
+    floor = float(REST[:, 1].min())
+    target = point + [0.0, REST[j("LeftFoot"), 1] - floor, 0.0]
+    span = slice(15, 45)
+
+    def gap(motion):
+        return np.linalg.norm(joint_positions(motion)[span, j("LeftFoot")] - target, axis=1).mean()
+
+    assert result.rounds >= 1
+    assert gap(result.motion) < 0.35 * gap(start)
+    after = joint_positions(result.motion)[span, j("LeftFoot")]
+    assert after[:, 1].mean() > 0.30
+
+
+def test_contact_fallback_rejects_lower_likeness_even_when_drift_drops(monkeypatch):
+    import camera_flux.refine as module
+    from camera_flux.refine import _contact_drift
+
+    start, evidence, scene, _point, truth = hand_on_fence()
+    rotations = truth.rotations.copy()
+    rotations[:, j("LeftLeg")] = euler("x", 2.0) @ rotations[:, j("LeftLeg")]
+    candidate = replace(truth, rotations=rotations)
+    before = likeness.measure(start, evidence, K)
+    cand_like = likeness.measure(candidate, evidence, K)
+    assert before.total - 0.5 < cand_like.total < before.total
+    assert _contact_drift(candidate, scene) < _contact_drift(start, scene) - 0.01
+    guarded = module._guard(start, candidate, evidence, K, before.error)
+    assert _contact_drift(guarded, scene) < _contact_drift(start, scene) - 0.01
+    monkeypatch.setattr(module, "_fit", lambda *args: candidate)
+    result = refine(start, evidence, K, rounds=1, scene=scene)
+    assert result.rounds == 0 and result.motion is start
+
+
+def test_scene_none_is_identical_to_the_default_call():
+    truth = walk()
+    start = disturb(truth, "offset")
+    evidence = film(truth)
+    default = refine(start, evidence, K, rounds=2)
+    explicit = refine(start, evidence, K, rounds=2, scene=None)
+    np.testing.assert_array_equal(default.motion.rotations, explicit.motion.rotations)
+    np.testing.assert_array_equal(default.motion.root_positions, explicit.motion.root_positions)
+    assert default.before.total == explicit.before.total
+    assert default.after.total == explicit.after.total
+    assert default.rounds == explicit.rounds

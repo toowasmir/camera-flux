@@ -14,10 +14,17 @@ Timeline:     every per-frame array has one entry per clip frame, at ``Clip.fps`
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
+
+
+SurfaceKind = Literal["floor", "fence", "wall", "step", "prop"]
+ContactSource = Literal["auto", "ai", "manual"]
+SURFACE_KINDS: tuple[SurfaceKind, ...] = ("floor", "fence", "wall", "step", "prop")
+CONTACT_SOURCES: tuple[ContactSource, ...] = ("auto", "ai", "manual")
 
 
 class CameraFluxError(Exception):
@@ -48,12 +55,26 @@ class _Saved:
     """Save and load a dataclass of arrays, so that each stage can run on its own."""
 
     def save(self, path: Path) -> None:
-        np.savez_compressed(path, **{f.name: np.asarray(getattr(self, f.name)) for f in fields(self)})
+        arrays = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if val is not None:
+                arrays[f.name] = np.asarray(val)
+        np.savez_compressed(path, **arrays)
 
     @classmethod
     def load(cls, path: Path):
         with np.load(path, allow_pickle=False) as data:
-            return cls(**{f.name: data[f.name] for f in fields(cls)})
+            kwargs = {}
+            for f in fields(cls):
+                if f.name in data:
+                    kwargs[f.name] = data[f.name]
+            return cls(**kwargs)
+
+
+def _expect_rotations(name: str, r: np.ndarray) -> None:
+    if not np.allclose(r @ np.swapaxes(r, -1, -2), np.eye(3), atol=1e-3) or (np.linalg.det(r) < 0).any():
+        raise ValueError(f"{name} contains matrices that are not rotations")
 
 
 def _expect(name: str, array: np.ndarray, shape: tuple) -> None:
@@ -78,16 +99,142 @@ class ActorTrack(_Saved):
 
 @dataclass
 class Camera(_Saved):
-    """The static camera that is exported. The same ``intrinsics`` must be given to the pose model."""
+    """The camera that is exported. The same ``intrinsics`` must be given to the pose model.
+
+    For a static camera ``rotations`` and ``positions`` are ``None``. For a moving camera they
+    hold one ``world_from_camera`` rotation and world position per clip frame, while ``rotation``
+    and ``position`` hold the representative (frame 0) pose for backward-compatible callers.
+    """
 
     intrinsics: np.ndarray  # (3, 3) in clip pixels
     rotation: np.ndarray  # (3, 3) world_from_camera
     position: np.ndarray  # (3,) camera centre in world space
+    rotations: np.ndarray | None = None  # (T, 3, 3) world_from_camera per frame, or None
+    positions: np.ndarray | None = None  # (T, 3) camera centre per frame, or None
 
     def __post_init__(self) -> None:
         _expect("intrinsics", self.intrinsics, (3, 3))
         _expect("rotation", self.rotation, (3, 3))
         _expect("position", self.position, (3,))
+        if (self.rotations is None) != (self.positions is None):
+            raise ValueError("Camera rotations and positions must both be set or both be None")
+        if self.rotations is not None and self.positions is not None:
+            _expect("rotations", self.rotations, (None, 3, 3))
+            _expect("positions", self.positions, (len(self.rotations), 3))
+            if len(self.rotations) < 1:
+                raise ValueError("Camera trajectory must have at least one frame")
+            _expect_rotations("rotations", self.rotations)
+
+    @property
+    def is_moving(self) -> bool:
+        return self.rotations is not None and self.positions is not None
+
+    @property
+    def frame_count(self) -> int:
+        return len(self.rotations) if self.rotations is not None else 1
+
+    def rotation_at(self, frame: int) -> np.ndarray:
+        if self.rotations is None:
+            return self.rotation
+        idx = max(0, min(int(frame), len(self.rotations) - 1))
+        return self.rotations[idx]
+
+    def position_at(self, frame: int) -> np.ndarray:
+        if self.positions is None:
+            return self.position
+        idx = max(0, min(int(frame), len(self.positions) - 1))
+        return self.positions[idx]
+
+
+@dataclass
+class Surface:
+    """One reconstructed 3D scene surface in world metres (+Y up)."""
+
+    id: str
+    kind: SurfaceKind
+    center: np.ndarray  # (3,) world metres
+    normal: np.ndarray  # (3,) unit normal vector in world space
+    size: np.ndarray  # (3,) (width, height, depth) in local axes, metres (> 0)
+    rotation: np.ndarray  # (3, 3) world_from_local rotation matrix
+    confidence: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("Surface id must be a non-empty string")
+        if self.kind not in SURFACE_KINDS:
+            raise ValueError(f"Unsupported surface kind {self.kind!r}")
+        self.center = np.asarray(self.center, dtype=np.float64)
+        self.normal = np.asarray(self.normal, dtype=np.float64)
+        self.size = np.asarray(self.size, dtype=np.float64)
+        self.rotation = np.asarray(self.rotation, dtype=np.float64)
+        self.confidence = float(self.confidence)
+        _expect("center", self.center, (3,))
+        _expect("normal", self.normal, (3,))
+        _expect("size", self.size, (3,))
+        _expect("rotation", self.rotation, (3, 3))
+        norm = float(np.linalg.norm(self.normal))
+        if abs(norm - 1.0) > 1e-2:
+            raise ValueError(f"Surface normal must be a unit vector (norm={norm})")
+        if (self.size <= 0).any():
+            raise ValueError("Surface size components must be positive")
+        _expect_rotations("rotation", self.rotation)
+        if not (0.0 <= self.confidence <= 1.0):
+            raise ValueError("Surface confidence must be in [0, 1]")
+
+
+@dataclass
+class SceneContact:
+    """A time span during which a hand or foot rests on a scene surface."""
+
+    joint: str
+    start: int  # inclusive clip frame
+    end: int  # exclusive clip frame
+    surface_id: str
+    point: np.ndarray  # (3,) world metres on the surface
+    normal: np.ndarray  # (3,) unit outward normal at the contact
+    source: ContactSource = "auto"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.joint, str) or not self.joint.strip():
+            raise ValueError("SceneContact joint must be a non-empty string")
+        if not isinstance(self.surface_id, str) or not self.surface_id.strip():
+            raise ValueError("SceneContact surface_id must be a non-empty string")
+        self.start = int(self.start)
+        self.end = int(self.end)
+        if self.start < 0 or self.end <= self.start:
+            raise ValueError(f"Invalid contact span [{self.start}, {self.end})")
+        self.point = np.asarray(self.point, dtype=np.float64)
+        self.normal = np.asarray(self.normal, dtype=np.float64)
+        _expect("point", self.point, (3,))
+        _expect("normal", self.normal, (3,))
+        norm = float(np.linalg.norm(self.normal))
+        if abs(norm - 1.0) > 1e-2:
+            raise ValueError(f"SceneContact normal must be a unit vector (norm={norm})")
+        if self.source not in CONTACT_SOURCES:
+            raise ValueError(f"Unsupported contact source {self.source!r}")
+
+
+@dataclass
+class Scene:
+    """Reconstructed scene surfaces and real hand/foot contacts in world space."""
+
+    surfaces: list[Surface] = field(default_factory=list)
+    contacts: list[SceneContact] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        ids = [s.id for s in self.surfaces]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Scene surface ids must be unique")
+        known = set(ids)
+        for contact in self.contacts:
+            if contact.surface_id not in known:
+                raise ValueError(f"SceneContact references unknown surface {contact.surface_id!r}")
+
+    def surface(self, surface_id: str) -> Surface | None:
+        for s in self.surfaces:
+            if s.id == surface_id:
+                return s
+        return None
 
 
 @dataclass

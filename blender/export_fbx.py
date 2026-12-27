@@ -18,7 +18,7 @@ import traceback
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Quaternion, Vector
 
 # Canonical Y-up (+Y up, +Z forward, +X right) -> Blender Z-up (+Z up, -Y forward, +X right).
 # Matches bpy.ops.import_anim.bvh defaults (axis_forward='-Z', axis_up='Y').
@@ -94,8 +94,36 @@ def _key_zero_pose(armature_obj: bpy.types.Object, frame: int) -> None:
             pbone.keyframe_insert(data_path="rotation_euler", frame=frame)
 
 
-def _create_camera(scene: bpy.types.Scene, camera_cfg: dict) -> bpy.types.Object:
-    """Build a static Blender camera from OpenCV intrinsics and world_from_camera pose."""
+def _camera_matrix_blender(rot_wc, pos_w) -> Matrix:
+    """Convert a world_from_camera pose (OpenCV, Y-up world) to a Blender camera matrix."""
+    if isinstance(rot_wc, Matrix):
+        r_wc = rot_wc.to_3x3()
+    else:
+        r_wc = Matrix([list(map(float, row)) for row in rot_wc])
+    if isinstance(pos_w, Vector):
+        t_w = pos_w.copy()
+    else:
+        t_w = Vector(tuple(float(v) for v in pos_w))
+    r_bc = _BLENDER_FROM_WORLD @ r_wc @ _OPENCV_FROM_BLENDER_CAM
+    t_b = _BLENDER_FROM_WORLD @ t_w
+    mat_4x4 = r_bc.to_4x4()
+    mat_4x4.translation = t_b
+    return mat_4x4
+
+
+def _create_camera(
+    scene: bpy.types.Scene,
+    camera_cfg: dict,
+    *,
+    frame_offset: int = 0,
+) -> bpy.types.Object:
+    """Build a Blender camera from OpenCV intrinsics and a static or per-frame world pose.
+
+    When ``camera_cfg`` has ``"moving": true`` with ``rotations``/``positions``, the camera
+    is keyframed on frames ``frame_offset .. frame_offset + T - 1`` using quaternion
+    shortest-path sign continuity. With ``frame_offset=0`` (FBX export) frame ``-1`` also
+    holds frame 0's pose, matching the shifted armature action.
+    """
     k = camera_cfg["intrinsics"]
     fx = float(k[0][0])
     fy = float(k[1][1])
@@ -128,18 +156,63 @@ def _create_camera(scene: bpy.types.Scene, camera_cfg: dict) -> bpy.types.Object
         cam_data.shift_x = (0.5 * res_x - cx) / res_y
         cam_data.shift_y = (cy - 0.5 * res_y) / res_y
 
-    r_wc = Matrix([list(map(float, row)) for row in camera_cfg["rotation"]])
-    t_w = Matrix.Translation(tuple(float(v) for v in camera_cfg["position"]))
-    r_bc = _BLENDER_FROM_WORLD @ r_wc @ _OPENCV_FROM_BLENDER_CAM
-    t_b = _BLENDER_FROM_WORLD @ t_w.translation
-
     cam_obj = bpy.data.objects.new("Camera", cam_data)
-    mat_4x4 = r_bc.to_4x4()
-    mat_4x4.translation = t_b
-    cam_obj.matrix_world = mat_4x4
+    rotations = camera_cfg.get("rotations")
+    positions = camera_cfg.get("positions")
+    moving = bool(camera_cfg.get("moving")) and bool(rotations) and bool(positions)
+
+    if not moving:
+        # Static camera: exact same behavior as 0.4 (no animation data).
+        cam_obj.matrix_world = _camera_matrix_blender(camera_cfg["rotation"], camera_cfg["position"])
+        scene.collection.objects.link(cam_obj)
+        scene.camera = cam_obj
+        return cam_obj
+
+    if len(rotations) != len(positions):
+        raise ValueError(
+            f"Moving camera has {len(rotations)} rotations and {len(positions)} positions; "
+            "they must have the same length."
+        )
+
+    cam_obj.rotation_mode = "QUATERNION"
+    prev_quat = None
+    first_loc = None
+    first_quat = None
+    for index, (rotation, position) in enumerate(zip(rotations, positions)):
+        mat = _camera_matrix_blender(rotation, position)
+        loc, quat, _scale = mat.decompose()
+        if prev_quat is not None:
+            dot = (
+                prev_quat.w * quat.w
+                + prev_quat.x * quat.x
+                + prev_quat.y * quat.y
+                + prev_quat.z * quat.z
+            )
+            if dot < 0.0:
+                quat = Quaternion((-quat.w, -quat.x, -quat.y, -quat.z))
+        prev_quat = quat
+        if first_loc is None:
+            first_loc, first_quat = loc, quat
+        frame = index + frame_offset
+        cam_obj.location = loc
+        cam_obj.rotation_quaternion = quat
+        cam_obj.keyframe_insert(data_path="location", frame=frame)
+        cam_obj.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+
+    if frame_offset == 0 and first_loc is not None:
+        # Pre-roll pose matching _key_zero_pose(armature_obj, -1) for the FBX export.
+        cam_obj.location = first_loc
+        cam_obj.rotation_quaternion = first_quat
+        cam_obj.keyframe_insert(data_path="location", frame=-1)
+        cam_obj.keyframe_insert(data_path="rotation_quaternion", frame=-1)
 
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
+    # Leave the camera evaluated at its first pose (frame offset), not the last keyed frame.
+    cam_obj.location = first_loc
+    cam_obj.rotation_quaternion = first_quat
+    scene.frame_set(frame_offset)
+    bpy.context.view_layer.update()
     return cam_obj
 
 

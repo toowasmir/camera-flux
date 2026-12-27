@@ -1,4 +1,5 @@
 import sys
+import warnings
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -229,7 +230,9 @@ def test_full_pipeline_mocked_static_and_turning_camera(
             "camera_flux.pose.pipeline.refine_cam_root_to_kp2d",
             return_value=np.zeros((gem_count, 3)),
         ),
+        warnings.catch_warnings(record=True) as caught,
     ):
+        warnings.simplefilter("always")
         result = estimate_motion(clip, tmp_path, weights, camera_mode=camera_mode)
 
     assert isinstance(result, PoseResult)
@@ -294,19 +297,29 @@ def test_full_pipeline_mocked_static_and_turning_camera(
     assert np.allclose(cam_r @ cam_r.T, np.eye(3), atol=1e-6)
     assert np.isclose(np.linalg.det(cam_r), 1.0, atol=1e-6)
     assert np.linalg.norm(cam_r - np.eye(3)) > 1.0
-    assert np.linalg.norm(cam_r - np.diag([-1.0, -1.0, 1.0])) > 0.25
-    # Gravity-aligned: world up in the (mean) camera matches the true camera.
-    mean_true = Rotation.from_matrix(r_wc).mean().as_matrix()
-    assert np.allclose(cam_r[1], mean_true[1], atol=1e-2)
+    # Gravity-aligned: world up in the exported (frame 0) camera matches the true camera.
+    assert np.allclose(cam_r[1], r_true[1], atol=1e-2)
     assert result.camera.position[2] < -2.0
+    assert result.camera.is_moving == (camera_mode == "background")
+    if camera_mode == "background":
+        assert not any("exported camera does not move" in str(w.message) for w in caught)
 
-    # 6. Evidence: the keypoints and the real camera, on the clip timeline.
+    # 6. Evidence: the keypoints and the camera, on the clip timeline.
     evidence = result.evidence
     assert np.allclose(evidence.keypoints[:, :, 2], result.confidence)
+    assert np.allclose(cam_r, evidence.camera_rotations[0], atol=1e-6)
     if camera_mode == "static":
+        assert result.camera.rotations is None and result.camera.positions is None
         assert np.allclose(evidence.camera_rotations, result.camera.rotation)
         assert np.allclose(evidence.camera_positions, result.camera.position)
     else:
+        assert result.camera.rotations is not None and result.camera.positions is not None
+        assert len(result.camera.rotations) == clip.frame_count
+        assert len(result.camera.positions) == clip.frame_count
+        assert np.allclose(result.camera.rotations, evidence.camera_rotations)
+        assert np.allclose(result.camera.positions, evidence.camera_positions)
+        assert np.allclose(result.camera.rotation, result.camera.rotations[0])
+        assert np.allclose(result.camera.position, result.camera.positions[0])
         turned = evidence.camera_rotations[0].T @ evidence.camera_rotations[-1]
         assert np.isclose(np.degrees(Rotation.from_matrix(turned).magnitude()), 25.0, atol=1.0)
         # The root is where the real camera saw it.
