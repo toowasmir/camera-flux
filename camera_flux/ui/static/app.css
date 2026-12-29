@@ -126,7 +126,11 @@ progress:indeterminate { background: linear-gradient(90deg, #4b4b4b 35%, var(--k
 progress:indeterminate::-webkit-progress-bar { background: none; }
 @keyframes pass { from { background-position: 100% 0; } to { background-position: 0 0; } }
 .character .file { display: block; margin: 10px 0 8px; }
+.character .field { margin-top: 18px; }
+.character select { font: inherit; color: var(--ink); background: var(--well); border: 1px solid var(--line); border-radius: 3px; padding: 5px 8px; min-width: 0; }
 .character .plain { margin-top: 8px; text-align: left; }
+.character :disabled { opacity: .5; }
+#undo:disabled { opacity: .5; }
 #notice { margin: -24px 0 18px; color: var(--warn); } #notice:empty { display: none; }
 #queueFailed { margin: -12px 0 24px; } #queueFailed:empty { display: none; }
 .ai, .understood { margin-top: 26px; overflow-wrap: anywhere; }

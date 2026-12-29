@@ -24,11 +24,14 @@ export const api = {
   choose: (layer, version) => post("api/project/choose", { layer, version }),
   redo: (start, end, whole_body) => post("api/project/redo", { start, end, whole_body }),
   edits: (edits) => post("api/project/edits", { edits }),
+  undo: () => post("api/project/undo"),
   enqueue: (id, duration) => post("api/start", { queue: true, id, start: 0, duration }),
   resume: () => post("api/start", { resume: true }),
   unqueue: (id) => post("api/queue/remove", { id }),
   sheet: (n) => `api/sheet?n=${n}&${Date.now()}`,
-  character: (file) => call(`api/character?name=${encodeURIComponent(file.name)}`, { method: "PUT", body: file }),
+  character: (file, preset = "blender", inPlace = false) => call(
+    `api/character?name=${encodeURIComponent(file.name)}&preset=${encodeURIComponent(preset)}&in_place=${inPlace ? 1 : 0}`,
+    { method: "PUT", body: file }),
   upload: (file, onProgress) => new Promise((resolve, reject) => { // XMLHttpRequest reports upload progress, fetch does not
     const x = new XMLHttpRequest(); x.open("PUT", `api/video?name=${encodeURIComponent(file.name)}`); x.responseType = "json";
     x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);

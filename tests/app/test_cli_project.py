@@ -14,7 +14,7 @@ import pytest
 from camera_flux import cli
 from camera_flux import fill as real_fill
 from camera_flux import project as real_project
-from camera_flux.edit import Speed, Trim
+from camera_flux.edit import Smooth, Speed, Trim
 from camera_flux.export import write_bvh
 from camera_flux.quality import read_bvh
 from camera_flux.types import (ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult, Scene,
@@ -385,3 +385,149 @@ def test_the_real_project_of_a_run_holds_what_was_written(run, monkeypatch):
     loaded = real_project.Project.load(run.out)
     assert loaded.name == "clip.mp4" and loaded.start == 0.0 and not loaded.stale
     assert np.allclose(read_bvh(run.out / "motion.bvh").root_positions, loaded.motion().root_positions, atol=1e-3)
+
+
+def test_smooth_and_simplify_flags_apply_to_plan_and_fbx(run):
+    assert run("--smooth", "--simplify", "0.4", "--progress-json") == 0
+    plan = json.loads((run.out / "plan.json").read_text(encoding="utf-8"))
+    assert plan["edits"] == [{"type": "smooth", "amount": 0.5, "preserve_contacts": True}]
+    assert _saved()[-1]["edits"] == [Smooth(0.5, True)]
+    fbx_calls = [data for name, data in run.calls if name == "write_fbx"]
+    assert len(fbx_calls) == 2
+    assert all(data["simplify"] == 0.4 for data in fbx_calls)
+    assert {data["path"].name for data in fbx_calls} == {"motion.fbx", "motion_edited.fbx"}
+    bvh_names = [data["path"].name for name, data in run.calls if name == "write_bvh"]
+    assert "motion_edited.bvh" in bvh_names
+
+
+def test_smooth_zero_adds_no_edit_or_edited_files(run):
+    assert run("--smooth", "0") == 0
+    assert not (run.out / "plan.json").exists()
+    assert not (run.out / "motion_edited.bvh").exists()
+    assert not (run.out / "motion_edited.fbx").exists()
+    assert _saved()[-1]["edits"] == []
+
+
+def test_depth_scene_is_opt_in_and_keeps_ensure_weights_compatible(run, monkeypatch):
+    import camera_flux.scene as scene_module
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("estimate_depth_surfaces must not run without --depth-scene")
+
+    monkeypatch.setattr(scene_module, "estimate_depth_surfaces", unexpected)
+    assert run() == 0
+    ensure_calls = [data for name, data in run.calls if name == "ensure_weights"]
+    assert ensure_calls and "depth" not in ensure_calls[0]
+
+
+def test_depth_scene_adds_surfaces_and_requests_depth_weights(run, monkeypatch):
+    import camera_flux.scene as scene_module
+
+    seen: list[dict] = []
+    returned: list[Scene] = []
+    extra = Surface(
+        "depth_wall_1",
+        "wall",
+        np.array([0.0, 1.0, 2.0]),
+        np.array([0.0, 0.0, 1.0]),
+        np.array([1.5, 1.5, 0.12]),
+        np.eye(3),
+        0.8,
+    )
+
+    def fake_depth(video_path, motion, camera, evidence, *, weights_dir, base_scene=None):
+        seen.append(
+            {
+                "video_path": video_path,
+                "motion": motion,
+                "camera": camera,
+                "evidence": evidence,
+                "weights_dir": weights_dir,
+                "base_scene": base_scene,
+            }
+        )
+        assert base_scene is not None
+        merged = Scene([*base_scene.surfaces, extra], base_scene.contacts)
+        returned.append(merged)
+        return merged
+
+    monkeypatch.setattr(scene_module, "estimate_depth_surfaces", fake_depth)
+    assert run("--depth-scene", "--progress-json") == 0
+    ensure_calls = [data for name, data in run.calls if name == "ensure_weights"]
+    assert ensure_calls and ensure_calls[0]["depth"] is True
+    assert len(seen) == 1
+    call = seen[0]
+    prepare = next(data for name, data in run.calls if name == "prepare_video")
+    working_clip = Path(prepare["work_dir"]) / "work.avi"
+    assert Path(call["video_path"]) == working_clip
+    assert Path(call["video_path"]) != run.tmp / "clip.mp4"
+    assert len(call["motion"].rotations) == 4
+    assert call["camera"] is not None and call["evidence"] is not None
+    assert call["weights_dir"] == cli._DEFAULT_WEIGHTS_DIR
+    assert [surface.id for surface in call["base_scene"].surfaces] == ["floor"]
+    assert returned and _saved()[-1]["scene"] is returned[0]
+    written_scene = json.loads((run.out / "scene.json").read_text(encoding="utf-8"))
+    assert [surface["id"] for surface in written_scene["surfaces"]] == ["floor", "depth_wall_1"]
+
+
+def test_depth_scene_receives_trimmed_working_clip_path(run, monkeypatch):
+    import camera_flux.scene as scene_module
+
+    seen: list[Path] = []
+
+    def fake_depth(video_path, motion, camera, evidence, *, weights_dir, base_scene=None):
+        seen.append(Path(video_path))
+        return base_scene
+
+    monkeypatch.setattr(scene_module, "estimate_depth_surfaces", fake_depth)
+    assert run("--start", "1.5", "--duration", "2.0", "--depth-scene") == 0
+    prepare = next(data for name, data in run.calls if name == "prepare_video")
+    assert prepare["start"] == 1.5 and prepare["duration"] == 2.0
+    source = run.tmp / "clip.mp4"
+    working_clip = Path(prepare["work_dir"]) / "work.avi"
+    assert seen and seen[0] == working_clip
+    assert seen[0] != source
+    assert seen[0].name == "work.avi"
+
+
+def test_depth_scene_failure_warns_and_keeps_the_existing_scene(run, monkeypatch, capsys):
+    import camera_flux.scene as scene_module
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("depth boom")
+
+    monkeypatch.setattr(scene_module, "estimate_depth_surfaces", broken)
+    assert run("--depth-scene", "--progress-json") == 0
+    events = _events(capsys)
+    warnings = [event["text"] for event in events if event.get("event") == "warning"]
+    assert any(
+        "Depth scene geometry could not be estimated" in text
+        and "depth boom" in text
+        and "Continuing with the existing scene" in text
+        for text in warnings
+    )
+    scene = _saved()[-1]["scene"]
+    assert scene is not None and [surface.id for surface in scene.surfaces] == ["floor"]
+    written_scene = json.loads((run.out / "scene.json").read_text(encoding="utf-8"))
+    assert [surface["id"] for surface in written_scene["surfaces"]] == ["floor"]
+    assert (run.out / "motion.bvh").is_file()
+
+
+def test_depth_scene_uses_explicit_scene_as_base(run, monkeypatch, tmp_path):
+    import camera_flux.scene as scene_module
+    from camera_flux.scene import write_scene_json
+
+    scene_path = tmp_path / "my_scene.json"
+    write_scene_json(_scene(), scene_path)
+    seen: list[Scene | None] = []
+
+    def fake_depth(video_path, motion, camera, evidence, *, weights_dir, base_scene=None):
+        seen.append(base_scene)
+        assert base_scene is not None
+        return base_scene
+
+    monkeypatch.setattr(scene_module, "estimate_depth_surfaces", fake_depth)
+    assert run("--scene", str(scene_path), "--depth-scene") == 0
+    assert seen and seen[0] is not None
+    assert [surface.id for surface in seen[0].surfaces] == ["floor", "fence_1"]
+    assert _saved()[-1]["scene"] is seen[0]

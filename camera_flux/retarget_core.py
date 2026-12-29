@@ -10,7 +10,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -21,6 +21,23 @@ except ImportError:  # inside the Blender add-on, where camera_flux is not insta
     class CameraFluxError(Exception):
         """An expected failure. The message is shown to the user as it is."""
 
+
+ExportPreset = Literal["blender", "unity", "unreal"]
+EXPORT_PRESETS: tuple[str, ...] = ("blender", "unity", "unreal")
+SIMPLIFY_RANGE: tuple[float, float] = (0.0, 1.0)
+
+
+def validate_simplify(value: object) -> float:
+    """Validate the FBX keyframe-reduction amount and return it as a float in [0, 1]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise CameraFluxError("simplify must be a number from 0.0 to 1.0.")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise CameraFluxError("simplify must be a finite number from 0.0 to 1.0.") from None
+    if not np.isfinite(number) or not SIMPLIFY_RANGE[0] <= number <= SIMPLIFY_RANGE[1]:
+        raise CameraFluxError(f"simplify must be a number from 0.0 to 1.0 (got {value!r}).")
+    return number
 
 # Canonical Y-up (+Y up, +Z forward, +X left) -> Blender Z-up (+Z up, -Y forward, +X left).
 _BLENDER_FROM_WORLD = np.array(
@@ -1134,13 +1151,15 @@ def compute_retarget_data(
     up_dir: np.ndarray,
     *,
     keep_heading: bool = False,
+    in_place: bool = False,
 ) -> tuple[list[str], str, np.ndarray, np.ndarray, float, float, list[tuple[str, str]], list[str], list[str], np.ndarray]:
     """Compute per-frame local bone quaternions (T, B, 4) and hips local positions (T, 3).
 
     When ``keep_heading=False``, the motion is rotated around world +Z so the
     character starts facing its own rest-pose forward direction in frame 1.
     If the actor starts sideways in the video, that starting direction becomes
-    "forward".
+    "forward". When ``in_place=True``, horizontal root travel is removed while
+    vertical bounce/jumps and all bone rotations (including facing) are kept.
     """
     bones = armature["bones"]
     by_name, _children = _build_bone_graph(bones)
@@ -1295,8 +1314,13 @@ def compute_retarget_data(
 
     # Start XY relative to frame 0 of the source scaled onto character hips XY, Z relative to rest.
     hips_world_raw = np.empty((frames, 3), dtype=np.float64)
-    hips_world_raw[:, 0] = hips_rest_w[0] + scale * (src_hips_pos[:, 0] - src_hips_pos[0, 0])
-    hips_world_raw[:, 1] = hips_rest_w[1] + scale * (src_hips_pos[:, 1] - src_hips_pos[0, 1])
+    if in_place:
+        # Hold horizontal root at the aligned frame-0 origin; keep vertical bounce/jumps.
+        hips_world_raw[:, 0] = hips_rest_w[0]
+        hips_world_raw[:, 1] = hips_rest_w[1]
+    else:
+        hips_world_raw[:, 0] = hips_rest_w[0] + scale * (src_hips_pos[:, 0] - src_hips_pos[0, 0])
+        hips_world_raw[:, 1] = hips_rest_w[1] + scale * (src_hips_pos[:, 1] - src_hips_pos[0, 1])
     hips_world_raw[:, 2] = hips_rest_w[2] + scale * (src_hips_pos[:, 2] - src_hips_rest[2])
 
     # Compute exact constant floor offset so the character's lowest sole in contact sits at z = 0.

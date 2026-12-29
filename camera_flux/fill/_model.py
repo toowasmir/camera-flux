@@ -82,13 +82,15 @@ class Model:
             except RuntimeError:  # after a CUDA error; the first error is the one to report
                 pass
 
-    def generate(self, names, rest, rotations, root, hidden, keyframes, effectors, *, seed, variants):
+    def generate(self, names, rest, rotations, root, hidden, keyframes, effectors, *, seed, variants,
+                 waypoints=None):
         """Generates ``variants`` motions on the input's own rig.
 
         ``rotations`` (T, J, 3, 3) and ``root`` (T, 3) are the input at 30 fps. ``hidden`` (T,) marks the
         frames that hold anything from unseen clip frames. ``keyframes`` are frames
         whose whole pose is fixed; ``effectors`` maps other frames to {joint: world position}, with None
-        for the position that the input has there. Returns (variants, T, J, 3, 3) and (variants, T, 3).
+        for the position that the input has there. ``waypoints`` maps frames to world [x, z] root
+        targets, guiding only the smooth root XZ path. Returns (variants, T, J, 3, 3) and (variants, T, 3).
         """
         import torch
 
@@ -125,11 +127,16 @@ class Model:
             frames_total = len(root)
             observed = torch.zeros(frames_total, rep.dim, device=device)
             mask = torch.zeros(frames_total, rep.dim, dtype=torch.bool, device=device)
+            keyframe_set = {int(f) for f in keyframes}
             if len(keyframes):
                 f = torch.tensor(keyframes, device=device)
                 rep.constrain(observed, mask, f, positions[f], smooth[f], range(skeleton.JOINTS))
+            active_effectors = {
+                int(frame): targets for frame, targets in effectors.items()
+                if int(frame) not in keyframe_set
+            }
             groups: dict[tuple, list] = {}
-            for frame, targets in sorted(effectors.items()):
+            for frame, targets in sorted(active_effectors.items()):
                 groups.setdefault(tuple(sorted(targets)), []).append(frame)
             for joints, frames in groups.items():
                 f = torch.tensor(frames, device=device)
@@ -137,12 +144,23 @@ class Model:
                 for joint in joints:
                     ids = [skeleton.NAMES.index(n) for n in EFFECTORS[joint]]
                     for row, frame in enumerate(frames):
-                        target = effectors[frame][joint]
+                        target = active_effectors[frame][joint]
                         if target is not None:
                             pinned[row, ids] += as_tensor((target - origin) * scale) - pinned[row, ids[0]]
                 rep.constrain(observed, mask, f, pinned, smooth[f],
                               [skeleton.NAMES.index(n) for j in joints for n in EFFECTORS[j]],
                               global_rotations[f], [skeleton.NAMES.index(EFFECTORS[j][0]) for j in joints])
+            active_waypoints = {
+                int(f): waypoints[f] for f in (waypoints or {}) if int(f) not in keyframe_set
+            }
+            if active_waypoints:
+                wp_frames = np.array(sorted(active_waypoints), dtype=np.int64)
+                wp_values = np.stack([
+                    np.asarray(active_waypoints[int(f)], dtype=np.float64).reshape(2) for f in wp_frames
+                ], axis=0)
+                wp_model = (wp_values - origin[[0, 2]]) * scale
+                rep.constrain_root_2d(observed, mask, torch.tensor(wp_frames, dtype=torch.long, device=device),
+                                      as_tensor(wp_model))
             generator = torch.Generator(device).manual_seed(seed)
             features = self.model.generate(observed.repeat(variants, 1, 1), mask.repeat(variants, 1, 1),
                                            skeleton.heading_angle(positions[0]), generator=generator)

@@ -1,11 +1,15 @@
 """Estimate and remove slowly drifting floor height from foot-contact frames.
 
-Limitation: this estimator assumes a single slowly drifting flat floor plane.
-Real changes in floor height (such as stairs or stepping onto a platform) are
-treated as slow drift and flattened toward ``y = 0`` over the smoothing window.
+Limitation: the estimator assumes a single slowly drifting flat floor plane.
+Slow changes (camera/depth drift) are followed. Sudden sustained height changes such as
+stepping onto a platform are only followed up to ``max_rise_m_s`` (default 0.08 m/s),
+so a real raised surface keeps its height for scene detection instead of being flattened.
+Downward changes are followed immediately (stepping back down to lower ground).
 """
 
 from __future__ import annotations
+
+import math
 
 import numpy as np
 
@@ -30,6 +34,7 @@ def estimate_floor_height(
     *,
     sigma_seconds: float = 0.5,
     huber_delta_m: float = 0.03,
+    max_rise_m_s: float = 0.08,
 ) -> np.ndarray:
     """Estimate a slowly varying floor height ``(T,)`` in metres (+Y up).
 
@@ -41,6 +46,10 @@ def estimate_floor_height(
     extrapolation. Outside the first and last contact frames the boundary floor
     height is held constant.
 
+    Upward floor rise is rate-limited to ``max_rise_m_s`` (default 0.08 m/s) so
+    brief landings onto a raised surface (such as a bank or step) are not
+    flattened as floor drift; downward transitions remain uncapped.
+
     If no frame has foot contact anywhere in the clip, returns a constant floor
     height equal to the global minimum Y (no relative motion is altered).
     """
@@ -51,8 +60,10 @@ def estimate_floor_height(
     t_count = jp.shape[0]
     if contact.shape != (t_count, 2):
         raise ValueError(f"Expected foot_contact ({t_count}, 2), got {contact.shape}")
-    if fps <= 0:
-        raise ValueError("fps must be positive")
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("fps must be a finite positive number")
+    if not math.isfinite(max_rise_m_s) or max_rise_m_s <= 0:
+        raise ValueError("max_rise_m_s must be a finite positive number")
 
     obs_t: list[int] = []
     obs_y: list[float] = []
@@ -109,7 +120,22 @@ def estimate_floor_height(
     # Bridge gaps linearly between the smoothed contact-frame floor heights so
     # long contact-free spans never develop a kernel transition step.
     all_t = np.arange(t_count, dtype=np.float64)
-    return np.interp(all_t, ts, obs_floor)
+    floor = np.interp(all_t, ts, obs_floor)
+
+    # Real raised surfaces (steps, banks, platforms) look like an abrupt upward
+    # change in contact height. Limit how fast the estimated floor may rise so
+    # such a surface stays above the floor for scene detection; slower drift and
+    # downward changes (stepping back to lower ground) are kept as they are.
+    if t_count > 1:
+        max_step = float(max_rise_m_s) / float(fps)
+        limited = np.empty_like(floor)
+        limited[0] = floor[0]
+        for t in range(1, t_count):
+            cap = limited[t - 1] + max_step
+            raw = floor[t]
+            limited[t] = raw if raw <= cap else cap
+        floor = limited
+    return floor
 
 
 def remove_floor_drift(
@@ -120,6 +146,7 @@ def remove_floor_drift(
     *,
     sigma_seconds: float = 0.35,
     sole_clearance_m: float = 0.0,
+    max_rise_m_s: float = 0.08,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Subtract the estimated slow floor height from world joints and root Y.
 
@@ -132,6 +159,7 @@ def remove_floor_drift(
         foot_contact,
         fps,
         sigma_seconds=sigma_seconds,
+        max_rise_m_s=max_rise_m_s,
     )
     shift = floor - float(sole_clearance_m)
     jp_corr = np.asarray(joints_world, dtype=np.float64).copy()

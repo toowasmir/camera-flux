@@ -19,10 +19,17 @@ from camera_flux.ui._system import _WinJob
 
 UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _ALLOWED_CHARACTER_EXTS = {".fbx", ".glb", ".vrm", ".blend"}
+_CHARACTER_PRESETS = ("blender", "unity", "unreal")
 
 
-def _default_character_cmd(motion_bvh: Path, character: Path, out: Path, blender: Path) -> list[str]:
-    return [sys.executable, "-m", "camera_flux.ui._character", *map(str, (motion_bvh, character, out, blender))]
+def _default_character_cmd(
+    motion_bvh: Path, character: Path, out: Path, blender: Path, *, preset: str = "blender", in_place: bool = False
+) -> list[str]:
+    cmd = [sys.executable, "-m", "camera_flux.ui._character", *map(str, (motion_bvh, character, out, blender))]
+    cmd += ["--preset", preset]
+    if in_place:
+        cmd.append("--in-place")
+    return cmd
 
 
 class CharacterJobs:
@@ -42,8 +49,17 @@ class CharacterJobs:
         return candidate
 
     def start_character_retarget(
-        self, raw_name: str, stream, content_length: int
+        self,
+        raw_name: str,
+        stream,
+        content_length: int,
+        preset: str = "blender",
+        in_place: bool = False,
     ) -> tuple[int, dict[str, object]]:
+        if preset not in _CHARACTER_PRESETS:
+            return 400, {"error": "Unknown export preset. Choose one of: blender, unity, unreal."}
+        if not isinstance(in_place, bool):
+            return 400, {"error": "Invalid in_place value."}
         if content_length <= 0:
             return 400, {"error": "Uploaded character file is empty."}
 
@@ -90,6 +106,8 @@ class CharacterJobs:
                 "file": None,
                 "error": None,
                 "warnings": [],
+                "preset": preset,
+                "in_place": in_place,
             }
             self._char_cancelled = False
             edited = inside(out_dir, "motion_edited.bvh")
@@ -132,7 +150,9 @@ class CharacterJobs:
                 try:
                     work.mkdir()
                     proc = subprocess.Popen(
-                        self._character_cmd_builder(motion_bvh, char_path, result_path, blender),
+                        self._character_cmd_builder(
+                            motion_bvh, char_path, result_path, blender, preset=preset, in_place=in_place
+                        ),
                         cwd=str(REPO_ROOT),
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
@@ -153,7 +173,10 @@ class CharacterJobs:
 
         threading.Thread(
             target=self._finish_character,
-            args=(job, safe_name, proc, win_job, char_path, result_path, work, prev_character, problem, frames),
+            args=(
+                job, safe_name, proc, win_job, char_path, result_path, work, prev_character, problem, frames,
+                preset, in_place,
+            ),
             daemon=True,
         ).start()
         return 200, resp
@@ -170,6 +193,8 @@ class CharacterJobs:
         previous: dict[str, object] | None,
         problem: str,
         frames: int,
+        preset: str = "blender",
+        in_place: bool = False,
     ) -> None:
         report: dict[str, object] = {}
         stderr = ""
@@ -205,6 +230,8 @@ class CharacterJobs:
                 "file": result_path.name if done else None,
                 "error": error,
                 "warnings": [str(w) for w in report.get("warnings", []) if str(w).strip()] if done else [],
+                "preset": preset,
+                "in_place": in_place,
             }
             if done:
                 job.files.append({"name": result_path.name, "size": result_path.stat().st_size, "character": True})

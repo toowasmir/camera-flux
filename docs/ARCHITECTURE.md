@@ -448,3 +448,147 @@ def scene_contact_error(motion: Motion, scene: Scene) -> dict[str, float]
 - `project.py` saves and loads moving `Camera` and optional `Scene` in `.project` (backward-compatible with format 1 projects that lack them).
 - `preview.py` / `figure.js` include compact `scene` surfaces in `preview.json` and draw detected non-floor surfaces (fence, wall, step, prop) in the 3D orbit view as subtle studio wireframes.
 - `blender/addon/camera_flux/` reads `scene.json` if present and imports clean named proxy meshes (`Scene_Floor`, `Scene_Fence_*`, `Scene_Wall_*`, `Scene_Step_*`, `Scene_Prop_*`) into a `Scene` sub-collection with semi-transparent viewport display.
+
+## Director, game-ready motion, presets, and MCP (0.6)
+
+Milestone 0.6 turns `camera-flux` into a video-first, game-ready animation studio controlled either from the desktop window/CLI or by the user's own AI over a local stdio **MCP** server — with zero new heavy model weights or licences.
+
+### Extended edits and clip composition (`camera_flux/edit.py`, `camera_flux/motion_ops.py`, `camera_flux/understand/plan.py`)
+
+`Edit` union gains three deterministic CPU edit types alongside `Trim`, `Speed`, `Mirror`, `JumpHeight`, `SoftLanding`:
+
+```python
+@dataclass(frozen=True)
+class Loop:
+    blend_frames: int | None = None   # None = auto (~0.25s, clamped to [4, T // 3])
+
+@dataclass(frozen=True)
+class InPlace:
+    axes: Literal["xz", "z", "xyz"] = "xz"  # default removes horizontal root travel, keeps vertical bounce
+
+@dataclass(frozen=True)
+class Style:
+    energy: float = 1.0       # [0.5, 1.5] scales pose motion around mean/rest posture
+    lean: float = 0.0         # [-0.4, 0.4] rad forward/back spine pitch
+    arm_spread: float = 0.0   # [-0.4, 0.4] rad shoulder/arm abduction
+    head_pitch: float = 0.0   # [-0.4, 0.4] rad neck/head pitch
+```
+
+Execution order in `apply_edits`: `JumpHeight` → `SoftLanding` → `Style` → `Mirror` → `Speed`/`Trim` → `InPlace` → `Loop` (so trimming/retiming happens on input-frame indices, and loop closure seals the final trimmed/retimed boundaries cleanly). Neutral `Style(1.0, 0.0, 0.0, 0.0)` is an exact no-op. All three are serialized in `plan.json` and `.project` via `plan_to_dict`/`plan_from_dict` (`type`: `"loop"`, `"in_place"`, `"style"`).
+
+`camera_flux/motion_ops.py`:
+
+```python
+def loop_seam_error(motion: Motion) -> dict[str, float]
+    # {"joint_gap_mean_cm", "joint_gap_max_cm", "root_y_gap_cm", "rot_gap_max_deg"} between last and first frame.
+
+def extend_motion(motion: Motion, *, before_s: float = 0.0, after_s: float = 0.0,
+                  weights_dir: Path | None = None, seed: int = 0) -> Motion
+    # Extends start/end by up to 8.0 s each. Uses Kimodo keyframe conditioning when weights_dir has Kimodo weights,
+    # otherwise falls back to smooth CPU damped continuation (keeping floor y = 0).
+
+def join_motions(motions: Sequence[Motion], *, transition_s: float = 0.35, align_heading: bool = True,
+                 weights_dir: Path | None = None, seed: int = 0) -> Motion
+    # Joins >= 2 motions (resampling later clips to motions[0].fps, validating matching skeletons).
+    # Aligns each clip's start root XZ (and horizontal yaw when align_heading=True) to the previous clip's end,
+    # bridging with Kimodo when weights exist or C2-smooth SLERP + Hermite root on CPU.
+```
+
+### Character-first retarget and engine export presets (`camera_flux/retarget.py`, `blender/retarget.py`)
+
+```python
+ExportPreset = Literal["blender", "unity", "unreal"]
+
+def apply_to_character(motion_bvh: Path, character: Path, out: Path, blender: Path, *,
+                       bone_map: Path | None = None, with_mesh: bool = True,
+                       keep_heading: bool = False, preset: ExportPreset = "blender",
+                       in_place: bool = False) -> RetargetReport
+```
+
+- `preset="blender"` (default): identical to 0.5.0.
+- `preset="unity"`: Unity Humanoid-compatible FBX (`apply_scale_options="FBX_SCALE_ALL"`, `bake_space_transform=True`, `axis_forward="-Z"`, `axis_up="Y"`, `add_leaf_bones=False`).
+- `preset="unreal"`: Unreal Mannequin/IK Rig-compatible FBX (`axis_forward="-Y"`, `axis_up="Z"`, `primary_bone_axis="Y"`, `secondary_bone_axis="X"`, `mesh_smooth_type="FACE"`, `armature_nodetype="NULL"`, `add_leaf_bones=False`).
+- `in_place=True`: removes horizontal root travel during retargeting while keeping vertical Y bounce and facing rotation.
+- CLI (`python -m camera_flux.retarget`) gains `--preset blender|unity|unreal` and `--in-place`.
+- `RetargetReport` gains `preset: str = "blender"` and `in_place: bool = False`.
+
+### Local stdio MCP server (`camera_flux/mcp/`)
+
+`python -m camera_flux.mcp [--output DIR] [--weights DIR] [--blender PATH] [--no-images] [--allow-root DIR ...]` serves standard JSON-RPC 2.0 MCP (`2025-03-26` / `2024-11-05`) over stdio with Python standard library only (zero new packages, zero network ports).
+`python -m camera_flux.mcp --print-config` prints a ready-to-paste MCP client configuration snippet.
+
+- **Security:** no shell execution, no network calls, path traversal rejected, all outputs confined inside `output_root`, input video/character files never overwritten, `--allow-root` optionally restricts input file reads, `--no-images` disables returning preview JPEG bytes.
+- **GPU lock & async jobs:** heavy operations (`start_extract`, `apply_to_character`, `compose_motions`) run as managed background jobs with unique `job_id`, strictly 1 active GPU job at a time, and clean subprocess cancellation via `cancel_job`.
+- **Tools:** `list_results`, `inspect_video`, `start_extract`, `job_status`, `cancel_job`, `inspect_result`, `get_preview_sheets`, `edit_motion`, `undo_edit`, `choose_version`, `compose_motions`, `apply_to_character`.
+
+### Project undo, CLI shortcuts, and Studio UI (6D)
+
+- `Project` adds `undo_stack: list[list[Edit]]` (persisted in `project.json`, max 20 entries, backward-compatible with format-1 projects lacking it) and `undo_edits(project) -> bool`; `python -m camera_flux.project <folder> undo` restores the prior edit state and re-exports.
+- `main.py` gains `--character FILE`, `--preset blender|unity|unreal`, `--loop`, `--in-place` for one-command video-to-game-character output.
+- Desktop Studio UI adds Loop, In-Place, Style (energy/lean), Undo, and character Export Preset (`Blender`/`Unity`/`Unreal`) + In-Place controls in EN and TR.
+
+## Polishing, guided motion, showcase, and optional depth scene (0.6.1)
+
+Four additive capabilities built cleanly on 0.6.0, preserving offline-by-default privacy and existing approved licences (`Apache-2.0`, `NVIDIA Open Model License`, `MIT`/`CC0` for optional dev/asset helpers):
+
+### 6E — Adaptive motion smoothing (`Smooth`) and FBX keyframe reduction (`simplify`)
+
+- `camera_flux/edit.py` adds a deterministic CPU edit type to the `Edit` union:
+  ```python
+  @dataclass(frozen=True)
+  class Smooth:
+      amount: float = 0.5             # [0.0, 1.0]; 0.0 is an exact no-op
+      preserve_contacts: bool = True  # keep grounded soles planted and never sink below y = 0
+  ```
+- Execution order in `apply_edits`: `JumpHeight` → `SoftLanding` → `Style` → `Smooth` → `Mirror` → `Speed`/`Trim` → `InPlace` → `Loop`.
+- Adaptive per-bone geodesic low-pass filtering in `so(3)` suppresses micro-jitter and single-frame spikes (`pop_deg_s2`, `jerk_m_s3`) while reducing smoothing weight on fast intentional rotations/arcs; `preserve_contacts=True` prevents floating or sinking on originally grounded frames.
+- Serialized in `camera_flux/understand/plan.py` as `{"type": "smooth", "amount": 0.5, "preserve_contacts": true}` (`amount` defaults to `0.5`, `preserve_contacts` defaults to `True`).
+- Optional FBX keyframe reduction `simplify: float = 0.0` (`[0.0, 1.0]`, default `0.0` = disabled/unchanged) in `camera_flux/export/blender_runner.py::write_fbx`, `blender/export_fbx.py`, `camera_flux/retarget.py::apply_to_character`, and `blender/retarget.py`: error-bounded Douglas-Peucker F-curve decimation keeping endpoints and setting `AUTO_CLAMPED` Bezier handles so baked FBX curves are clean and hand-editable in Blender. `RetargetReport` gains `simplify: float = 0.0`.
+
+### 6F — Kimodo constrained motion editing (`guide_motion`)
+
+- `camera_flux/motion_ops.py` adds:
+  ```python
+  def guide_motion(
+      motion: Motion,
+      *,
+      pin_frames: Sequence[int] = (),
+      effectors: dict[int, dict[str, Sequence[float]]] | None = None,
+      waypoints: dict[int, Sequence[float]] | None = None,
+      edit_span: tuple[int, int] | None = None,
+      weights_dir: Path | None = None,
+      seed: int = 0,
+  ) -> Motion
+  ```
+- Supports full-body pose keyframes (`pin_frames`), end-effector 3D world targets (`LeftHand`, `RightHand`, `LeftFoot`, `RightFoot`), and 2D root XZ waypoints (`waypoints`) over the whole clip or `edit_span` (<= 8.0 s, C2-blended seamlessly at span edges).
+- Uses the already-installed `Kimodo-SOMA-RP-v1.2` weights (`camera_flux/_vendor/kimodo/motion_rep.py` + `camera_flux/fill/_model.py`, adding 2D root waypoint conditioning) when weights + CUDA exist, with deterministic C2 CPU fallback (smooth root waypoint spline + damped limb/effector guidance + floor `y >= 0`) when absent. Zero new model weights or licences.
+
+### 6G — Blender 5.3 PBR scene showcase and opt-in Poly Haven CC0 assets
+
+- `camera_flux/scene/showcase.py` + `blender/scene_showcase.py`:
+  ```python
+  def fetch_polyhaven_assets(cache_dir: Path, *, preset: str = "rooftop",
+                             allow_network: bool = False) -> dict[str, Path]
+
+  def render_showcase(result_dir: Path, out_dir: Path, blender: Path, *,
+                      character_fbx: Path | None = None,
+                      style: Literal["studio", "rooftop", "outdoor"] = "studio",
+                      frames: Sequence[int] | None = None,
+                      render_video: bool = False,
+                      assets_dir: Path | None = None,
+                      fetch_assets: bool = False) -> dict
+  ```
+- Offline by default (`allow_network=False` / `fetch_assets=False`): builds a PBR-lit Blender 5.3 scene from `scene.json` (`floor`, `wall`, `step`, `fence`, `prop`) + `motion.fbx` or `character_fbx` using procedural PBR materials (or locally cached CC0 Poly Haven HDRI/PBR textures when present), writes `showcase.blend`, hero PNGs, contact sheet, and optional MP4.
+- When `allow_network=True`, downloads only CC0 Poly Haven HDRI/PBR files over HTTPS with strict size/timeout caps and atomic caching into `cache_dir` alongside `assets_manifest.json`.
+
+### 6H — Optional depth-based 3D scene geometry (`--depth-scene`, Apache-2.0)
+
+- `camera_flux/scene/depth.py` + `camera_flux/scene/weights.json` (optional model manifest for `depth-anything/Depth-Anything-V2-Small-hf`, **Apache-2.0**, ~95 MB, loaded via already-installed `transformers.DepthAnythingForDepthEstimation` with `local_files_only=True` — zero new pip packages).
+- Pure-CPU testable geometry helpers (`calibrate_metric_depth`, `backproject_background`, `extract_planes_ransac`, `merge_depth_surfaces`) + end-to-end `estimate_depth_surfaces(video_path, motion, camera, evidence, *, weights_dir, base_scene=None, sample_count=8) -> Scene`.
+- Never downloaded or executed unless the user explicitly enables `--depth-scene` (and accepts the manifest licence or passes `--yes`).
+
+### 6I — Integration across CLI, MCP, and Studio UI
+
+- `main.py` gains `--smooth [0.5]`, `--simplify [0.0]`, and `--depth-scene`.
+- `camera_flux/mcp/tools.py` supports `smooth` in `edit_motion`, `simplify` in `apply_to_character`, plus `guide_motion` and `render_showcase` tools (preserving GPU lock, path confinement, and offline-by-default rules).
+- Desktop Studio UI adds a Smooth slider (EN/TR) alongside Loop, In-Place, and Style.

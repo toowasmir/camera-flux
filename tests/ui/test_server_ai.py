@@ -94,7 +94,7 @@ def test_cancel_stops_the_character_job_and_its_children(window, tmp_path):
     )
     state, req = window(
         blender_finder=lambda: Path("blender.exe"),
-        character_cmd_builder=lambda *a: [sys.executable, str(standin)],
+        character_cmd_builder=lambda *a, **kw: [sys.executable, str(standin)],
     )
     out = tmp_path / "output" / "clip"
     out.mkdir(parents=True)
@@ -299,7 +299,7 @@ def test_the_character_opens_with_the_length_of_the_motion_it_got(window, tmp_pa
     standin.write_text("import sys\nopen(sys.argv[1], 'w').write('x')\n", encoding="utf-8")
     used = []
 
-    def character_cmd(motion, character, out, blender):
+    def character_cmd(motion, character, out, blender, **options):
         used.append(motion.name)
         return [sys.executable, str(standin), str(out)]
 

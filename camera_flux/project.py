@@ -4,6 +4,7 @@
     python -m camera_flux.project <output folder> choose LAYER VERSION
     python -m camera_flux.project <output folder> redo START END [--frames] [--whole-body]
     python -m camera_flux.project <output folder> edits FILE
+    python -m camera_flux.project <output folder> undo
     python -m camera_flux.project <output folder> export
 
 The project lives in ``.project`` of the output folder: ``project.json`` (settings) and one ``.npz``
@@ -52,6 +53,7 @@ _JOINT_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _MAX_SETTINGS = 2_000_000  # bytes
 _MAX_NUMBERS = 1024**3  # bytes, unpacked
 _MAX_FRAMES, _MAX_JOINTS, _MAX_LAYERS, _MAX_VERSIONS = 200_000, 200, 500, 32
+_MAX_UNDO = 20  # earlier edit lists kept for undo
 _FAR = 1e7  # no position or pixel is farther from zero
 _OUTPUTS = ("motion.bvh", "motion.fbx", "motion_edited.bvh", "motion_edited.fbx")
 
@@ -80,6 +82,7 @@ class Project:
     next_seed: int = 1  # for the next redo
     stale: bool = False  # loaded after an export that did not finish: export again
     scene: Scene | None = None  # detected or provided scene geometry and contacts
+    undo_stack: list[list[Edit]] = field(default_factory=list)  # earlier edits lists, oldest first
 
     def motion(self) -> Motion:
         """The read motion with the chosen version of every layer."""
@@ -87,6 +90,9 @@ class Project:
 
     def edited(self) -> Motion | None:
         return edits_module.apply_edits(self.motion(), self.edits) if self.edits else None
+
+    def undo_edits(self) -> bool:
+        return undo_edits(self)
 
     def save(self) -> None:
         """A crash at any moment leaves the old state or the new one."""
@@ -194,9 +200,21 @@ def set_edits(project: Project, data: object) -> None:
     plan = plan_from_dict({"summary": "", "contacts": [], "edits": data, "notes": []}, project.frame_count)
     if plan.edits:
         edits_module.apply_edits(project.motion(), plan.edits)  # refuses what leaves no frame
+    if plan.edits != project.edits:
+        project.undo_stack.append(list(project.edits))
+        if len(project.undo_stack) > _MAX_UNDO:
+            project.undo_stack = project.undo_stack[-_MAX_UNDO:]
     project.edits = plan.edits
     if not {"quality", "likeness"} <= set(project.scores):  # edits leave both as they are
         _rescore(project)
+
+
+def undo_edits(project: Project) -> bool:
+    """Restore the edits from before the last change. False when there is nothing to undo."""
+    if not project.undo_stack:
+        return False
+    project.edits = project.undo_stack.pop()
+    return True
 
 
 def redo(project: Project, start: int, end: int, weights_dir: Path, *, whole_body: bool = False,
@@ -238,8 +256,15 @@ def summarize(project: Project) -> dict:
         "layers": [{"start": s.start, "end": s.end, "chosen": s.chosen,
                     "versions": [{"kind": v.kind, "score": v.score} for v in s.versions]} for s in project.layers],
         "edits": plan_to_dict(Plan("", edits=project.edits))["edits"],
+        "undo_depth": len(project.undo_stack),
         "scores": dict(project.scores),
     }
+
+
+def _edits_dict(edits: list[Edit]) -> list[dict]:
+    from camera_flux.understand.plan import Plan, plan_to_dict
+
+    return plan_to_dict(Plan("", edits=edits))["edits"]
 
 
 # --- writing -------------------------------------------------------------------------------------
@@ -381,6 +406,7 @@ def _stage_project(project: Project, stage: Path) -> tuple[tuple[Path, Path], st
                     "versions": [{"kind": v.kind, "score": v.score, "seed": v.seed} for v in s.versions]}
                    for s in project.layers],
         "edits": summarize(project)["edits"],
+        "undo_stack": [_edits_dict(entry) for entry in project.undo_stack],
         "contacts": [{"joint": c.joint, "start": c.start, "end": c.end,
                       "position": None if c.position is None else [float(x) for x in c.position]}
                      for c in project.contacts[:40]],
@@ -617,7 +643,8 @@ def _parse(folder: Path, data: dict) -> Project:
 
     required = ("format", "data", "clip", "layers", "edits", "contacts", "summary", "notes",
                 "scores", "next_seed")
-    _require(isinstance(data, dict) and set(required) <= set(data) <= set(required) | {"scene"}, "settings")
+    _require(isinstance(data, dict) and set(required) <= set(data) <= set(required) | {"scene", "undo_stack"},
+             "settings")
     clip = _keys(data["clip"], "clip", "name", "width", "height", "fps", "frame_count", "start", "duration")
     name = clip["name"]
     _require(isinstance(name, str) and 0 < len(name) <= 255 and name.isprintable()
@@ -651,6 +678,14 @@ def _parse(folder: Path, data: dict) -> Project:
             scores[key] = _float(value, "score")
 
     scene = scene_from_dict(data["scene"]) if "scene" in data else None
+    undo_stack = []
+    if "undo_stack" in data:
+        entries = data["undo_stack"]
+        _require(isinstance(entries, list) and len(entries) <= _MAX_UNDO, "undo stack")
+        for entry in entries:
+            _require(isinstance(entry, list), "undo stack entry")
+            saved = plan_from_dict({"summary": "", "contacts": [], "edits": entry, "notes": []}, frames)
+            undo_stack.append(saved.edits)
     path = folder / PROJECT_DIR / data["data"]
     _require(isinstance(data["data"], str) and _DATA_NAME.fullmatch(data["data"]), "data name")
     arrays = _read_numbers(path)
@@ -660,7 +695,7 @@ def _parse(folder: Path, data: dict) -> Project:
     return Project(folder, name, _int(clip["width"], "width", 1, 32768), _int(clip["height"], "height", 1, 32768),
                    fps, frames, _float(clip["start"], "start", 0), _float(clip["duration"], "duration", 0), pose,
                    layers, plan.edits, plan.contacts, plan.summary, plan.notes, scores,
-                   _int(data["next_seed"], "next seed", 0, 2**62), scene=scene)
+                   _int(data["next_seed"], "next seed", 0, 2**62), scene=scene, undo_stack=undo_stack)
 
 
 def _load(folder: Path) -> Project:
@@ -726,6 +761,7 @@ def _parser() -> argparse.ArgumentParser:
     again.add_argument("--weights", type=Path, default=Path(__file__).resolve().parent.parent / "weights")
     file = sub.add_parser("edits", parents=[common, changing], help="Set the list of changes (as in plan.json).")
     file.add_argument("file", type=Path)
+    sub.add_parser("undo", parents=[common, changing], help="Take back the last change to the list of edits.")
     sub.add_parser("export", parents=[common], help="Write the motion files again.").add_argument(
         "--blender", type=Path, help="Blender 4.5 or newer (default: search).")
     return parser
@@ -791,6 +827,9 @@ def _run(args: argparse.Namespace, emit) -> None:
         choose(project, args.layer, args.version)
     elif args.command == "edits":
         set_edits(project, _read_edits(args.file))
+    elif args.command == "undo":
+        if not undo_edits(project):
+            raise CameraFluxError("There is nothing to undo: this project has no earlier changes to its edits.")
     elif args.command == "redo":
         span = _span_in_frames(project, args.start, args.end, args.frames)
         stage(2)

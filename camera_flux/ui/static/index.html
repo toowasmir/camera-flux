@@ -133,6 +133,11 @@
     <button class="secondary" id="openFolder" data-t="openFolder"></button>
     <button class="secondary" id="change" data-t="change" hidden></button>
     <div class="character" id="character">
+      <label class="field"><span data-t="characterPreset"></span><select id="characterPreset">
+        <option value="blender" selected data-t="presetBlender"></option>
+        <option value="unity" data-t="presetUnity"></option>
+        <option value="unreal" data-t="presetUnreal"></option></select></label>
+      <label class="check"><input type="checkbox" id="characterInPlace"><span data-t="characterInPlace"></span><small data-t="characterInPlaceHelp"></small></label>
       <label class="secondary file"><input type="file" id="characterFile" accept=".fbx,.glb,.gltf,.vrm,.blend"><span data-t="character"></span></label>
       <p class="quiet" id="characterText" aria-live="polite"></p>
       <progress id="characterBusy" hidden></progress>
@@ -167,11 +172,17 @@
       <label class="check" id="partSpeed"><input type="checkbox" id="partSpeedOn"><span id="partSpeedText"></span></label>
       <label class="slide"><span data-t="jump"></span><output id="jumpOut"></output><input type="range" id="jump" min="0.5" max="1.5" step="0.05"></label>
       <label class="slide"><span data-t="landing"></span><output id="landingOut"></output><input type="range" id="landing" min="0" max="1" step="0.05"></label>
+      <label class="slide"><span data-t="smooth"></span><output id="smoothOut"></output><input type="range" id="smooth" min="0" max="1" step="0.05" value="0"></label>
+      <label class="slide"><span data-t="styleEnergy"></span><output id="styleEnergyOut"></output><input type="range" id="styleEnergy" min="0.5" max="1.5" step="0.05" value="1"></label>
+      <label class="slide"><span data-t="styleLean"></span><output id="styleLeanOut"></output><input type="range" id="styleLean" min="-0.4" max="0.4" step="0.02" value="0"></label>
       <label class="check"><input type="checkbox" id="mirror"><span data-t="mirror"></span></label>
+      <label class="check"><input type="checkbox" id="loop"><span data-t="loop"></span><small data-t="loopHelp"></small></label>
+      <label class="check"><input type="checkbox" id="inPlace"><span data-t="inPlace"></span><small data-t="inPlaceHelp"></small></label>
       <p class="trimmed" id="trimRow" hidden><span id="trimText"></span><button type="button" class="plain" id="keepAll" data-t="keepAll"></button></p>
       <button class="primary" id="apply" data-t="apply"></button>
       <small data-t="applyHelp"></small>
       <button type="button" class="plain" id="noChanges" data-t="noChanges"></button>
+      <button type="button" class="plain" id="undo" data-t="undo" disabled></button>
     </form>
     <div id="editBusy" hidden aria-live="polite"><p class="quiet" id="editBusyText"></p><progress></progress><button class="plain" id="editCancel" data-t="cancel" data-always></button></div>
     <button class="secondary back" id="editDone" data-t="editDone" data-always></button>

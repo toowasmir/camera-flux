@@ -153,6 +153,7 @@ function files() {
 }
 function character() {
   const c = app.job.character, busy = c?.state === "running"; $("characterBusy").hidden = $("cancelCharacter").hidden = !busy; $("characterFile").disabled = busy;
+  $("characterPreset").disabled = $("characterInPlace").disabled = busy;
   $("characterText").textContent = !c ? t("characterHelp") : busy ? t("characterBusy", { name: c.name }) : c.state === "done" ? t("characterDone", { name: c.file }) : `${t("characterFail", { name: c.name })}. ${c.error}`;
   $("openCharacter").hidden = c?.state !== "done"; $("openCharacter").textContent = c?.file ? t("openCharacter", { name: c.file }) : "";
 }
@@ -283,8 +284,9 @@ $("cancelCharacter").onclick = () => api.cancel().catch(notice);
 $("openBlender").onclick = () => api.open("blender").catch(notice); $("openFolder").onclick = () => api.open("folder").catch(notice); $("openCharacter").onclick = () => api.open("character").catch(notice);
 async function putOn(file) {
   if (app.job.character?.state === "running") return;
+  const preset = $("characterPreset").value || "blender", inPlace = $("characterInPlace").checked;
   $("notice").textContent = ""; app.job.character = { state: "running", name: file.name }; character();
-  try { await api.character(file); await follow(); } catch (err) { app.job.character = null; notice(err); files(); }
+  try { await api.character(file, preset, inPlace); await follow(); } catch (err) { app.job.character = null; notice(err); files(); }
 }
 $("characterFile").onchange = (e) => { const file = e.target.files[0]; e.target.value = ""; if (file) putOn(file); };
 async function follow() { // until the character is finished

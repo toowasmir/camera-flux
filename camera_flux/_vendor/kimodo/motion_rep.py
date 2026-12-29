@@ -109,6 +109,17 @@ class MotionRep(nn.Module):
             chosen = rotations[:, list(rotation_joints)]
             write(columns(offsets[3], rotation_joints, 6), torch.cat([chosen[..., 0], chosen[..., 1]], -1))
 
+    def constrain_root_2d(self, observed, mask, frames, root_2d):
+        """Writes smooth root XZ targets (columns 0 and 2) without locking the body pose."""
+        device = observed.device
+        frame_ids = torch.as_tensor(frames, dtype=torch.long, device=device).reshape(-1)
+        if frame_ids.numel() == 0:
+            return
+        values = torch.as_tensor(root_2d, dtype=observed.dtype, device=device).reshape(frame_ids.numel(), 2)
+        columns = torch.tensor([0, 2], dtype=torch.long, device=device)
+        observed[frame_ids[:, None], columns] = values
+        mask[frame_ids[:, None], columns] = True
+
     def decode(self, features: torch.Tensor):
         """Features (B, T, dim) to local rotations (B, T, 30, 3, 3) and root positions (B, T, 3)."""
         smooth, _, positions, rotations, _, _ = torch.split(features, _SIZES, -1)

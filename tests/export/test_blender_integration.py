@@ -52,6 +52,20 @@ def _key_range(obj):
             xs.extend(float(kp.co.x) for kp in fc.keyframe_points)
     return [min(xs), max(xs)] if xs else None
 
+def _key_counts(obj):
+    if not obj.animation_data or not obj.animation_data.action:
+        return []
+    act = obj.animation_data.action
+    counts = []
+    if hasattr(act, "layers"):
+        for layer in act.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    counts.extend(len(fc.keyframe_points) for fc in bag.fcurves)
+    elif hasattr(act, "fcurves"):
+        counts.extend(len(fc.keyframe_points) for fc in act.fcurves)
+    return counts
+
 mode = cfg["mode"]
 filepath = cfg["filepath"]
 if mode == "bvh":
@@ -131,6 +145,7 @@ out = {
     "fps_base": float(scene.render.fps_base),
     "effective_fps": float(scene.render.fps) / float(scene.render.fps_base),
     "arm_key_range": _key_range(arm),
+    "arm_key_counts": _key_counts(arm),
     "cam_key_range": _key_range(cams[0]) if cams else None,
     "rest": rest,
     "anim": anim,
@@ -687,3 +702,124 @@ def test_blender_failed_fbx_preserves_existing_file(
 
     assert fbx_path.read_bytes() == original
     assert list(out_dir.iterdir()) == [fbx_path]
+
+
+def test_write_fbx_rejects_invalid_simplify(tmp_path: Path, motion: Motion) -> None:
+    blender = tmp_path / "unused_blender.exe"
+    for bad in (True, np.bool_(True), -0.1, 1.1, float("nan"), float("inf"), 10**400, "0.5", None):
+        with pytest.raises(CameraFluxError, match="simplify"):
+            write_fbx(motion, _make_camera(), tmp_path / "bad.fbx", blender, simplify=bad)
+
+
+def test_blender_fbx_simplify_reduces_keys_and_preserves_motion(tmp_path: Path) -> None:
+    from tests.test_edit import make_body_motion
+
+    blender = _blender_exe()
+    frames = 40
+    motion = make_body_motion(frames=frames, amplitude=0.3)
+    camera = _make_camera()
+    names = motion.joint_names.tolist()
+    expected = joint_positions(motion)
+
+    default_fbx = tmp_path / "default.fbx"
+    simple_fbx = tmp_path / "simple.fbx"
+    write_fbx(motion, camera, default_fbx, blender)
+    write_fbx(motion, camera, simple_fbx, blender, simplify=0.6)
+
+    default_data = _inspect_in_blender(tmp_path, blender, "import_scene.fbx", default_fbx, names, frames)
+    simple_data = _inspect_in_blender(tmp_path, blender, "import_scene.fbx", simple_fbx, names, frames)
+
+    assert default_data["arm_key_range"] == [1.0, float(frames)]
+    assert simple_data["arm_key_range"] == [1.0, float(frames)]
+    assert default_data["arm_key_counts"] and min(default_data["arm_key_counts"]) == frames
+    assert sum(simple_data["arm_key_counts"]) < 0.5 * sum(default_data["arm_key_counts"])
+
+    anim_w = np.array(simple_data["anim"], dtype=np.float64) @ _WORLD_FROM_BLENDER.T
+    max_err_m = float(np.linalg.norm(anim_w - expected, axis=-1).max())
+    print(f"\n[simplify] default keys={sum(default_data['arm_key_counts'])} simplified keys={sum(simple_data['arm_key_counts'])} max_err={max_err_m * 1000:.2f} mm")
+    assert max_err_m < 0.02
+
+
+_ACTION_SIMPLIFY_SCRIPT = r"""
+import json
+import sys
+from pathlib import Path
+
+import bpy
+
+cfg = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text(encoding="utf-8"))
+sys.path.insert(0, cfg["blender_dir"])
+import export_fbx
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+arm_data = bpy.data.armatures.new("Arm")
+arm = bpy.data.objects.new("Arm", arm_data)
+scene.collection.objects.link(arm)
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode="EDIT")
+bone = arm_data.edit_bones.new("Bone")
+bone.head = (0.0, 0.0, 0.0)
+bone.tail = (0.0, 0.0, 1.0)
+bpy.ops.object.mode_set(mode="OBJECT")
+pbone = arm.pose.bones["Bone"]
+pbone.rotation_mode = "QUATERNION"
+import math
+for frame in range(cfg["frames"]):
+    angle = 0.9 * math.sin(frame * 0.25)
+    pbone.rotation_quaternion = (math.cos(angle / 2.0), math.sin(angle / 2.0), 0.0, 0.0)
+    pbone.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+act = arm.animation_data.action
+before_counts = [len(fc.keyframe_points) for fc in export_fbx._iter_action_fcurves(act)]
+before_eval = []
+for frame in range(cfg["frames"]):
+    before_eval.append([float(fc.evaluate(frame)) for fc in export_fbx._iter_action_fcurves(act)])
+export_fbx._decimate_action(act, cfg["simplify"])
+after_counts = [len(fc.keyframe_points) for fc in export_fbx._iter_action_fcurves(act)]
+handles = set()
+for fc in export_fbx._iter_action_fcurves(act):
+    for kp in fc.keyframe_points:
+        handles.add((kp.interpolation, kp.handle_left_type, kp.handle_right_type))
+after_eval = []
+for frame in range(cfg["frames"]):
+    after_eval.append([float(fc.evaluate(frame)) for fc in export_fbx._iter_action_fcurves(act)])
+max_dev = 0.0
+for i in range(len(before_eval)):
+    for j in range(len(before_eval[i])):
+        max_dev = max(max_dev, abs(before_eval[i][j] - after_eval[i][j]))
+Path(cfg["out"]).write_text(json.dumps({
+    "before_counts": before_counts,
+    "after_counts": after_counts,
+    "handles": sorted(handles),
+    "max_dev": max_dev,
+}), encoding="utf-8")
+"""
+
+
+def test_blender_action_simplify_dp_handles_and_error_bound(tmp_path: Path) -> None:
+    blender = _blender_exe()
+    script = tmp_path / "action_simplify.py"
+    script.write_text(_ACTION_SIMPLIFY_SCRIPT, encoding="utf-8")
+    out = tmp_path / "action_simplify_out.json"
+    cfg = tmp_path / "action_simplify_cfg.json"
+    simplify = 0.5
+    cfg.write_text(
+        json.dumps({
+            "blender_dir": str(Path(__file__).resolve().parents[2] / "blender"),
+            "frames": 32,
+            "simplify": simplify,
+            "out": str(out),
+        }),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [str(blender), "--background", "--factory-startup", "--offline-mode", "--python-exit-code", "1",
+         "--python", str(script), "--", str(cfg)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stderr}\n{proc.stdout}"
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert sum(data["before_counts"]) == 32 * 4
+    assert sum(data["after_counts"]) < sum(data["before_counts"]) * 0.5
+    assert data["handles"] == [["BEZIER", "AUTO_CLAMPED", "AUTO_CLAMPED"]]
+    assert data["max_dev"] <= simplify * 0.005 + 1e-9

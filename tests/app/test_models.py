@@ -506,3 +506,46 @@ def test_fill_weights_are_left_out_without_fill(tmp_path: Path) -> None:
     )
     assert [e.rel_path for e in models._load_entries([manifest], vitmatte=False)] == ["kimodo/model.bin", "yolox/a.onnx"]
     assert [e.rel_path for e in models._load_entries([manifest], vitmatte=False, fill=False)] == ["yolox/a.onnx"]
+
+
+def test_depth_weights_are_skipped_by_default_and_included_when_requested(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(models, "_ALLOWED_SCHEMES", ("https", "http"))
+    required_data = b"yolox"
+    depth_data = b"depth-anything"
+    required_rel = "yolox/model.bin"
+    depth_rel = "depth-anything-v2-small/model.safetensors"
+    state = _ServerState({required_rel: required_data, depth_rel: depth_data})
+    server, _, base_url = _start_server(state)
+    try:
+        pkg_root = tmp_path / "pkg"
+        manifest = _write_manifest(
+            pkg_root,
+            "scene",
+            [
+                _entry(base_url, required_rel, required_data),
+                _entry(base_url, depth_rel, depth_data, optional=True),
+            ],
+        )
+        monkeypatch.setattr(models, "_PACKAGE_ROOT", pkg_root)
+
+        assert [e.rel_path for e in models._load_entries([manifest], vitmatte=False)] == [required_rel]
+        assert [e.rel_path for e in models._load_entries([manifest], vitmatte=False, depth=True)] == [
+            required_rel,
+            depth_rel,
+        ]
+
+        weights_dir = tmp_path / "weights"
+        models.ensure_weights(weights_dir, assume_yes=True)
+        assert (weights_dir / required_rel).read_bytes() == required_data
+        assert not (weights_dir / depth_rel).exists()
+
+        models.ensure_weights(weights_dir, depth=True, assume_yes=True)
+        assert (weights_dir / depth_rel).read_bytes() == depth_data
+        output = capsys.readouterr().out
+        assert "depth-anything-v2-small/model.safetensors" in output
+        assert "Apache-2.0" in output
+    finally:
+        server.shutdown()
+        server.server_close()

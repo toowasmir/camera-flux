@@ -559,3 +559,41 @@ def test_contact_error_reports_exact_offset_and_sliding_contacts():
     error = scene_contact_error(low_motion, step_scene)
     assert error["non_floor_gap_mean_cm"] == pytest.approx(5.0, abs=0.15)
     assert error["non_floor_gap_max_cm"] == pytest.approx(5.0, abs=0.15)
+
+def bank_landing_motion(count: int = 78) -> Motion:
+    """Jump from the ground and land briefly on a raised bank, feet offset from the hips."""
+    time = np.arange(count) / FPS
+    root = np.zeros((count, 3), dtype=np.float64)
+    root[:, 1] = 1.0
+    ankles = planted_feet(root)
+    ankles[:, :, 1] = 0.0
+    flight = np.arange(30, 55)
+    root[flight, 1] = 1.0 + 0.9 * np.sin(np.pi * np.linspace(0.0, 1.0, len(flight)))
+    ankles[flight, 0, 1] = root[flight, 1] - 0.55 + 0.20 * np.sin(np.linspace(0.0, 3.0 * np.pi, len(flight)))
+    ankles[flight, 1, 1] = root[flight, 1] - 0.50 + 0.20 * np.cos(np.linspace(0.0, 3.0 * np.pi, len(flight)))
+    root[55:, 1] = 1.65
+    # On the bank: left foot rests frames 55..63, right foot rests 70..77, both at y = 0.65.
+    ankles[55:, :, 1] = 0.65
+    ankles[55:63, 0, 0] = -0.25
+    ankles[55:63, 0, 2] = 0.0
+    ankles[63:70, 0, 0] = np.linspace(-0.25, -0.10, 7)
+    ankles[70:, 0, 0] = -0.10
+    ankles[:55, 1, 0] = -0.10
+    ankles[55:70, 1, 0] = np.linspace(0.10, 0.35, 15)  # right foot in the air before its landing
+    ankles[55:70, 1, 1] = 0.78 + 0.04 * np.sin(np.linspace(0.0, np.pi, 15))
+    ankles[70:, 1, 0] = 0.25
+    ankles[70:, 1, 2] = 0.0
+    hands = swinging_hands(root, time)
+    return make_motion(root, ankles, hands)
+
+
+def test_bank_landing_with_brief_foot_contacts_detects_step():
+    scene = detect_scene(bank_landing_motion())
+    ids = [s.id for s in scene.surfaces]
+    assert "step_1" in ids, ids
+    step = scene.surface("step_1")
+    top = step.center[1] + step.size[1] / 2.0
+    assert top == pytest.approx(0.65, abs=0.06)
+    step_contacts = [c for c in scene.contacts if c.surface_id == "step_1"]
+    assert {c.joint for c in step_contacts} == {"LeftFoot", "RightFoot"}
+    assert not any(s.kind == "wall" for s in scene.surfaces)

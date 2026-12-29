@@ -65,6 +65,179 @@ def _iter_action_fcurves(action: bpy.types.Action):
         yield from action.fcurves
 
 
+def _douglas_peucker_indices(xs: list[float], ys: list[float], tol: float) -> list[int]:
+    """Return indices kept by error-bounded Douglas-Peucker curve decimation."""
+    n = len(xs)
+    if n <= 2:
+        return list(range(n))
+    keep = [False] * n
+    keep[0] = keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j <= i + 1:
+            continue
+        x0, x1 = xs[i], xs[j]
+        y0, y1 = ys[i], ys[j]
+        dx = x1 - x0
+        best = -1.0
+        best_k = -1
+        if dx == 0.0:
+            mid = 0.5 * (y0 + y1)
+            for k in range(i + 1, j):
+                dev = abs(ys[k] - mid)
+                if dev > best:
+                    best, best_k = dev, k
+        else:
+            slope = (y1 - y0) / dx
+            for k in range(i + 1, j):
+                dev = abs(ys[k] - (y0 + slope * (xs[k] - x0)))
+                if dev > best:
+                    best, best_k = dev, k
+        if best > tol and best_k >= 0:
+            keep[best_k] = True
+            stack.append((i, best_k))
+            stack.append((best_k, j))
+    return [idx for idx, flag in enumerate(keep) if flag]
+
+
+def _fcurve_tolerance(data_path: str, simplify: float) -> float:
+    path = data_path.lower()
+    if "quaternion" in path:
+        return simplify * 0.005
+    if "rotation" in path:
+        return simplify * 0.015
+    if "location" in path:
+        return simplify * 0.01
+    return simplify * 0.01
+
+
+def _set_auto_clamped(fcurve) -> None:
+    for kp in fcurve.keyframe_points:
+        kp.interpolation = "BEZIER"
+        kp.handle_left_type = "AUTO_CLAMPED"
+        kp.handle_right_type = "AUTO_CLAMPED"
+    fcurve.update()
+
+
+def _rebuild_fcurve(fcurve, points: list[tuple[float, float]], keep: list[int]) -> None:
+    co = [0.0] * (2 * len(keep))
+    for out_idx, k in enumerate(keep):
+        co[2 * out_idx] = points[k][0]
+        co[2 * out_idx + 1] = points[k][1]
+    fcurve.keyframe_points.clear()
+    fcurve.keyframe_points.add(len(keep))
+    fcurve.keyframe_points.foreach_set("co", co)
+    _set_auto_clamped(fcurve)
+
+
+def _decimate_action(action: bpy.types.Action, simplify: float) -> None:
+    """Decimate every F-curve of ``action`` with error-bounded Douglas-Peucker."""
+    if simplify <= 0.0:
+        return
+    for fcurve in _iter_action_fcurves(action):
+        points = sorted(
+            ((float(kp.co.x), float(kp.co.y)) for kp in fcurve.keyframe_points),
+            key=lambda item: item[0],
+        )
+        if len(points) <= 2:
+            if points:
+                _set_auto_clamped(fcurve)
+            continue
+        tol = _fcurve_tolerance(fcurve.data_path, simplify)
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        selected = sorted(set(_douglas_peucker_indices(xs, ys, tol)))
+        if len(selected) >= len(points):
+            _rebuild_fcurve(fcurve, points, selected)
+            continue
+        # Bezier AUTO_CLAMPED handles can bulge between kept keys; capture the original
+        # curve and re-add any dropped key needed to keep curve deviation within tol.
+        samples: list[float] = []
+        for i in range(len(points) - 1):
+            samples.append(points[i][0])
+            samples.append(0.5 * (points[i][0] + points[i + 1][0]))
+        samples.append(points[-1][0])
+        samples = sorted(set(samples))
+        reference = [float(fcurve.evaluate(x)) for x in samples]
+        while True:
+            _rebuild_fcurve(fcurve, points, selected)
+            worst_dev = 0.0
+            worst_x = samples[0]
+            for sample_x, ref_y in zip(samples, reference):
+                dev = abs(float(fcurve.evaluate(sample_x)) - ref_y)
+                if dev > worst_dev:
+                    worst_dev = dev
+                    worst_x = sample_x
+            if worst_dev <= tol or len(selected) >= len(points):
+                break
+            chosen = set(selected)
+            nearest = None
+            best_dist = None
+            for idx, (px, _py) in enumerate(points):
+                if idx in chosen:
+                    continue
+                dist = abs(px - worst_x)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    nearest = idx
+            if nearest is None:
+                break
+            selected = sorted(chosen | {nearest})
+
+
+def _install_export_simplify(simplify: float):
+    """Make Blender's FBX exporter bake only our Douglas-Peucker-selected samples."""
+    try:
+        import io_scene_fbx.fbx_utils as fbx_utils
+        import numpy as np
+    except Exception:
+        return None
+    cls = fbx_utils.AnimationCurveNodeWrapper
+    original = cls.simplify
+    rot_tol_deg = math.degrees(simplify * 0.015)
+    loc_tol = simplify * 0.01
+
+    def simplify_method(self, fac, step, force_keep=False):
+        if self._frame_times_array is None:
+            return
+        if not any("BBone#" in str(key) for key in self.elem_keys):
+            # Keyframe reduction applies to the armature action only.
+            self._frame_write_mask_array[:] = True
+            return
+        times = np.asarray(self._frame_times_array, dtype=np.float64)
+        values = np.asarray(self._frame_values_array, dtype=np.float64)
+        masks = np.zeros_like(values, dtype=bool)
+        group = self.fbx_group[0] if self.fbx_group else ""
+        if group == "Lcl Rotation":
+            tol = rot_tol_deg
+        elif group == "Lcl Translation":
+            tol = loc_tol
+        else:
+            tol = loc_tol * 0.5
+        xs = times.tolist()
+        for row in range(values.shape[0]):
+            ys = values[row].tolist()
+            keep = _douglas_peucker_indices(xs, ys, tol)
+            if keep:
+                masks[row, keep] = True
+                masks[row, 0] = True
+                masks[row, -1] = True
+        self._frame_write_mask_array[:] = masks
+        if self.force_keying or (force_keep and not self):
+            are_keyed = [True] * values.shape[0]
+        else:
+            are_keyed = np.any(masks, axis=1)
+        if self.force_startend_keying:
+            for is_keyed, row_mask in zip(are_keyed, masks):
+                if is_keyed:
+                    row_mask[0] = True
+                    row_mask[-1] = True
+
+    cls.simplify = simplify_method
+    return cls, original
+
+
 def _shift_action_frames(action: bpy.types.Action, delta: float) -> None:
     """Shift all keyframe times (and Bezier handles) in ``action`` by ``delta`` frames."""
     for fcurve in _iter_action_fcurves(action):
@@ -234,9 +407,12 @@ def main() -> None:
     sentinel_path = Path(job["sentinel_path"])
     frame_count = int(job["frame_count"])
     target_fps = float(job["fps"])
+    simplify = float(job.get("simplify", 0.0))
 
     if frame_count < 1:
         raise ValueError(f"frame_count must be >= 1, got {frame_count}")
+    if not math.isfinite(simplify) or not 0.0 <= simplify <= 1.0:
+        raise ValueError(f"simplify must be a finite number from 0.0 to 1.0, got {simplify!r}")
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -265,24 +441,31 @@ def main() -> None:
         raise RuntimeError("Imported BVH armature has no animation action.")
     _shift_action_frames(anim_data.action, -1.0)
     _key_zero_pose(armature_obj, -1)
+    _decimate_action(armature_obj.animation_data.action, simplify)
     scene.frame_start = 0
     scene.frame_end = frame_count - 1
     _create_camera(scene, job["camera"])
     scene.frame_set(-1)
 
     fbx_path.parent.mkdir(parents=True, exist_ok=True)
-    bpy.ops.export_scene.fbx(
-        filepath=str(fbx_path),
-        use_selection=False,
-        add_leaf_bones=False,
-        bake_anim=True,
-        bake_anim_use_all_actions=False,
-        bake_anim_use_nla_strips=False,
-        bake_anim_use_all_bones=True,
-        bake_anim_force_startend_keying=True,
-        bake_anim_step=1.0,
-        bake_anim_simplify_factor=0.0,
-    )
+    patch = _install_export_simplify(simplify) if simplify > 0.0 else None
+    try:
+        bpy.ops.export_scene.fbx(
+            filepath=str(fbx_path),
+            use_selection=False,
+            add_leaf_bones=False,
+            bake_anim=True,
+            bake_anim_use_all_actions=False,
+            bake_anim_use_nla_strips=False,
+            bake_anim_use_all_bones=True,
+            bake_anim_force_startend_keying=True,
+            bake_anim_step=1.0,
+            bake_anim_simplify_factor=1.0 if simplify > 0.0 else 0.0,
+        )
+    finally:
+        if patch is not None:
+            cls, original = patch
+            cls.simplify = original
 
     if not fbx_path.is_file() or fbx_path.stat().st_size == 0:
         raise RuntimeError(f"Blender reported success but FBX file is missing or empty: {fbx_path}")

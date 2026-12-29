@@ -605,7 +605,7 @@ def test_character_retarget_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyP
     has_blender = [True]
     blender_exe = tmp_path / "blender.exe"
     blender_exe.write_bytes(b"")
-    retarget_calls: list[tuple[Path, Path, Path, Path]] = []
+    retarget_calls: list[tuple[Path, Path, Path, Path, dict]] = []
     retarget_mode = ["ok"]
 
     standin = tmp_path / "standin_character.py"
@@ -624,8 +624,8 @@ def test_character_retarget_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyP
     )
     gate = tmp_path / "gate"
 
-    def character_cmd(motion_bvh: Path, character: Path, out: Path, blender: Path) -> list[str]:
-        retarget_calls.append((motion_bvh, character, out, blender))
+    def character_cmd(motion_bvh: Path, character: Path, out: Path, blender: Path, **options) -> list[str]:
+        retarget_calls.append((motion_bvh, character, out, blender, options))
         return [sys.executable, str(standin), retarget_mode[0], str(out), str(gate)]
 
     srv, state, _ = _start_test_server(
@@ -682,6 +682,7 @@ def test_character_retarget_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert job["character"]["file"] == "Kahraman ş_motion.fbx"
         assert job["character"]["warnings"] == ["Finger bone skipped"]
         assert any(f.get("character") is True and f["name"] == "Kahraman ş_motion.fbx" for f in job["files"])
+        assert retarget_calls[0][4] == {"preset": "blender", "in_place": False}
         assert not retarget_calls[0][1].exists()
 
         # Re-running same name creates unique output; while running, second character and start both get 409.
@@ -738,3 +739,107 @@ def test_character_retarget_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyP
         srv.shutdown()
         srv.server_close()
         state.shutdown()
+
+
+def test_character_preset_and_in_place_are_forwarded(tmp_path: Path) -> None:
+    blender_exe = tmp_path / "blender.exe"
+    blender_exe.write_bytes(b"")
+    seen: list[dict[str, object]] = []
+    standin = tmp_path / "standin_character.py"
+    standin.write_text(
+        "import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_bytes(b'x')\n", encoding="utf-8"
+    )
+
+    def character_cmd(motion_bvh: Path, character: Path, out: Path, blender: Path, **options) -> list[str]:
+        seen.append(options)
+        return [sys.executable, str(standin), str(out)]
+
+    srv, state, _ = _start_test_server(
+        tmp_path, blender_finder=lambda: blender_exe, character_cmd_builder=character_cmd
+    )
+    try:
+        cookie = _auth_cookie(srv, state)
+        out_dir = tmp_path / "output" / "clip"
+        out_dir.mkdir(parents=True)
+        (out_dir / "motion.bvh").write_text("bvh", encoding="utf-8")
+        state._last_finished_dir = out_dir
+        state._last_finished_frames = 50
+        state._last_finished_fps = 25.0
+        state._job = ui_server.JobState(state="done", frames=50, files=[], blender=True)
+
+        cases = [
+            ("name=a.fbx", {"preset": "blender", "in_place": False}),
+            ("name=a.fbx&preset=unity&in_place=1", {"preset": "unity", "in_place": True}),
+            ("name=a.fbx&preset=unreal&in_place=true", {"preset": "unreal", "in_place": True}),
+            ("name=a.fbx&preset=Unity&in_place=yes", {"preset": "unity", "in_place": True}),
+            ("name=a.fbx&preset=blender&in_place=0", {"preset": "blender", "in_place": False}),
+            ("name=a.fbx&preset=blender&in_place=false", {"preset": "blender", "in_place": False}),
+            ("name=a.fbx&preset=blender&in_place=no", {"preset": "blender", "in_place": False}),
+        ]
+        for query, expected in cases:
+            st, _, raw = _raw_req(srv, "PUT", f"/api/character?{query}", cookie=cookie, body=b"char")
+            assert st == 200, raw
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, _, sraw = _raw_req(srv, "GET", "/api/state", cookie=cookie)
+                job = json.loads(sraw)["job"]
+                if job["character"]["state"] != "running":
+                    break
+                time.sleep(0.03)
+            assert job["character"]["state"] == "done", job
+            assert seen[-1] == expected
+            assert job["character"]["preset"] == expected["preset"]
+            assert job["character"]["in_place"] == expected["in_place"]
+
+        calls = len(seen)
+        for query in (
+            "name=a.fbx&preset=maya",
+            "name=a.fbx&preset=",
+            "name=a.fbx&in_place=2",
+            "name=a.fbx&in_place=maybe",
+        ):
+            st, _, raw = _raw_req(srv, "PUT", f"/api/character?{query}", cookie=cookie, body=b"char")
+            assert st == 400 and json.loads(raw)["error"], (query, raw)
+        assert len(seen) == calls
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        state.shutdown()
+
+
+def test_default_character_cmd_has_preset_and_in_place_flags(tmp_path: Path) -> None:
+    from camera_flux.ui._charjob import _default_character_cmd
+
+    motion, character, out, blender = (tmp_path / name for name in ("motion.bvh", "hero.fbx", "out.fbx", "blender.exe"))
+    cmd = _default_character_cmd(motion, character, out, blender)
+    assert cmd[1:5] == ["-m", "camera_flux.ui._character", str(motion), str(character)]
+    assert cmd[5:7] == [str(out), str(blender)]
+    assert cmd[-2:] == ["--preset", "blender"] and "--in-place" not in cmd
+    cmd = _default_character_cmd(motion, character, out, blender, preset="unity", in_place=True)
+    assert cmd[-4:] == [str(blender), "--preset", "unity", "--in-place"]
+
+
+def test_character_child_forwards_preset_and_in_place(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import camera_flux.retarget as retarget
+    from camera_flux.ui import _character
+
+    seen: list[tuple] = []
+
+    def fake_apply(motion, character, out, blender, **options):
+        seen.append((motion, character, out, blender, options))
+        return types.SimpleNamespace(warnings=["w1"])
+
+    monkeypatch.setattr(retarget, "apply_to_character", fake_apply)
+    args = ["m.bvh", "c.fbx", "o.fbx", "blender.exe"]
+    assert _character.main(args) == 0
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {"warnings": ["w1"]}
+    assert seen[-1][4] == {"preset": "blender", "in_place": False}
+    assert _character.main(args + ["--preset", "unreal", "--in-place"]) == 0
+    assert seen[-1][4] == {"preset": "unreal", "in_place": True}
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        _character.main(args + ["--preset", "maya"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        _character.main(["only-one"])
+    assert exc.value.code == 2

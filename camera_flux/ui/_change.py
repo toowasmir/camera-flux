@@ -220,6 +220,8 @@ class ResultChanges:
             if not _whole(version, 0, len(view["layers"][layer]["versions"]) - 1):
                 raise ValueError("That version is not there.")
             return ["choose", str(layer), str(version)]
+        if what == "undo":
+            return ["undo"]
         if what == "redo":
             start, end, whole = body.get("start"), body.get("end"), body.get("whole_body", False)
             if not (_whole(start, 0, frames - 1) and _whole(end, start + 1, frames)):

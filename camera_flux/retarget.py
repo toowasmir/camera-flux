@@ -22,6 +22,8 @@ import numpy as np
 from camera_flux.export._io import atomic_write_text, cleanup_temp, create_exclusive_temp, ensure_parent_dir, replace_atomic
 from camera_flux.export.blender_runner import find_blender, run_blender, validate_blender_exe, write_job_json
 from camera_flux.retarget_core import (  # noqa: F401  (part of this module's interface)
+    EXPORT_PRESETS,
+    ExportPreset,
     auto_map_bones,
     compute_retarget_data,
     load_custom_bone_map,
@@ -37,6 +39,7 @@ from camera_flux.retarget_core import (  # noqa: F401  (part of this module's in
     _orthonormalize,
     _rodrigues,
     _rot_to_rotvec,
+    validate_simplify,
 )
 from camera_flux.types import CameraFluxError
 
@@ -55,12 +58,21 @@ class RetargetReport:
     floor_shift_m: float = 0.0
     armature_name: str = ""
     action_name: str = ""
+    preset: str = "blender"
+    in_place: bool = False
+    simplify: float = 0.0
 
     def format_short(self) -> str:
         lines = [
             f"Retargeted {len(self.pairs)} bones onto armature {self.armature_name!r} "
             f"(action {self.action_name!r}, scale={self.scale:.3f}, floor_shift={self.floor_shift_m:+.4f} m)."
         ]
+        if self.preset != "blender":
+            lines.append(f"Export preset: {self.preset}")
+        if self.in_place:
+            lines.append("In-place: horizontal root travel removed")
+        if self.simplify > 0.0:
+            lines.append(f"Keyframe reduction: simplify={self.simplify:.2f}")
         if self.unmapped:
             preview = ", ".join(self.unmapped[:8])
             suffix = f" (+{len(self.unmapped) - 8} more)" if len(self.unmapped) > 8 else ""
@@ -151,6 +163,9 @@ def apply_to_character(
     bone_map: Path | None = None,
     with_mesh: bool = True,
     keep_heading: bool = False,
+    preset: ExportPreset = "blender",
+    in_place: bool = False,
+    simplify: float = 0.0,
 ) -> RetargetReport:
     """Apply ``motion_bvh`` to ``character`` and export the result as an FBX file.
 
@@ -159,7 +174,16 @@ def apply_to_character(
     own rest-pose forward direction and start at its horizontal origin. If the
     person in the video starts sideways, that starting direction becomes
     "forward". Pass ``keep_heading=True`` to keep the video's heading.
+    ``preset`` selects engine FBX export settings (``blender``, ``unity``, or
+    ``unreal``). ``in_place=True`` removes horizontal root travel while keeping
+    vertical bounce and facing rotation. ``simplify`` (0.0 to 1.0) optionally
+    reduces the number of exported keyframes with error-bounded decimation.
     """
+    if preset not in EXPORT_PRESETS:
+        raise CameraFluxError(
+            f"Unknown export preset {preset!r}. Choose one of: {', '.join(EXPORT_PRESETS)}."
+        )
+    simplify_value = validate_simplify(simplify)
     bvh_path = Path(motion_bvh)
     char_path = Path(character)
     out_path = Path(out)
@@ -236,6 +260,7 @@ def apply_to_character(
                 forward_dir,
                 up_dir,
                 keep_heading=keep_heading,
+                in_place=in_place,
             )
         )
 
@@ -266,6 +291,8 @@ def apply_to_character(
                     "fps": float(src.fps),
                     "frame_count": int(src.world_pos.shape[0]),
                     "with_mesh": bool(with_mesh),
+                    "preset": preset,
+                    "simplify": simplify_value,
                     "animated_bones": animated_bones,
                     "hips_bone": hips_bone,
                 },
@@ -303,6 +330,9 @@ def apply_to_character(
         floor_shift_m=floor_shift,
         armature_name=armature["name"],
         action_name=action_name,
+        preset=preset,
+        in_place=bool(in_place),
+        simplify=simplify_value,
     )
 
 
@@ -327,6 +357,23 @@ def main(argv: list[str] | None = None) -> int:
         "--keep-heading",
         action="store_true",
         help="Keep the video's facing direction instead of turning frame 1 forward",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=EXPORT_PRESETS,
+        default="blender",
+        help="FBX export preset: blender (default), unity, or unreal",
+    )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Remove horizontal root travel while keeping vertical bounce and rotation",
+    )
+    parser.add_argument(
+        "--simplify",
+        type=float,
+        default=0.0,
+        help="Optional keyframe reduction amount from 0.0 (keep all keys) to 1.0",
     )
     parser.add_argument("--blender", help="Explicit path to Blender 4.5+ executable")
     args = parser.parse_args(argv)
@@ -353,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
             bone_map=bone_map,
             with_mesh=not args.no_mesh,
             keep_heading=bool(args.keep_heading),
+            preset=args.preset,
+            in_place=bool(args.in_place),
+            simplify=float(args.simplify),
         )
         print(report.format_short())
         print(f"Saved: {out_path}")

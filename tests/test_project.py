@@ -15,9 +15,10 @@ import camera_flux.export
 import camera_flux.fill as fill
 import camera_flux.likeness as likeness
 import camera_flux.project as project_module
-from camera_flux.edit import Mirror, Speed, Trim
+from camera_flux.edit import InPlace, Loop, Mirror, Speed, Trim
 from camera_flux.fill import Contact, make_versions
-from camera_flux.project import Project, choose, create, export, likeness_detail, main, redo, set_edits, summarize
+from camera_flux.project import (Project, choose, create, export, likeness_detail, main, redo, set_edits, summarize,
+                                 undo_edits)
 from camera_flux.types import (ActorTrack, Camera, CameraFluxError, Clip, Evidence, Motion, PoseResult,
                                Scene, SceneContact, Surface, default_intrinsics)
 from tests.fill.test_fill import NAMES, PARENTS, REST
@@ -87,8 +88,8 @@ def saved(tmp_path):
 
 
 def same(a: Project, b: Project):
-    for name in ("name", "width", "height", "fps", "frame_count", "start", "duration", "edits", "summary", "notes",
-                 "scores", "next_seed"):
+    for name in ("name", "width", "height", "fps", "frame_count", "start", "duration", "edits", "undo_stack",
+                 "summary", "notes", "scores", "next_seed"):
         assert getattr(a, name) == getattr(b, name), name
     for part in ("motion", "track", "camera", "evidence"):
         x, y = (getattr(p.pose, part) for p in (a, b))
@@ -293,6 +294,86 @@ def test_edits(saved):
         with pytest.raises(CameraFluxError):
             set_edits(saved, bad)
         assert saved.edits == []
+    assert saved.undo_stack == [[Speed(2.0, 10, 20), Mirror()], [Trim(0, 60)], [Mirror()]]
+
+
+def test_undo_edits_pushes_only_real_changes(saved):
+    assert saved.undo_stack == [] and summarize(saved)["undo_depth"] == 0
+    start = list(saved.edits)
+    assert undo_edits(saved) is False and saved.edits == start
+    set_edits(saved, [{"type": "mirror"}])  # already Mirror + Speed: different list, so this is a change
+    assert len(saved.undo_stack) == 1 and saved.undo_stack[0] == start
+    set_edits(saved, [{"type": "mirror"}])  # no-op: same edits, no history entry
+    assert len(saved.undo_stack) == 1
+    for bad in ([{"type": "delete"}], [{"type": "trim", "start": 0, "end": 999}]):
+        with pytest.raises(CameraFluxError):
+            set_edits(saved, bad)
+        assert len(saved.undo_stack) == 1 and saved.edits == [Mirror()]
+    assert undo_edits(saved) is True
+    assert saved.edits == start and saved.undo_stack == []
+    assert undo_edits(saved) is False
+
+
+def test_undo_stack_keeps_at_most_twenty_entries(saved):
+    changes = [[Speed(1.0 + 0.01 * i)] for i in range(1, 26)]
+    for edits in changes:
+        set_edits(saved, [{"type": "speed", "factor": edits[0].factor, "start": None, "end": None}])
+    assert len(saved.undo_stack) == 20 and saved.undo_stack[0] == changes[4]
+    assert summarize(saved)["undo_depth"] == 20
+    undone = []
+    while undo_edits(saved):
+        undone.append(saved.edits)
+    assert len(undone) == 20 and undone[0] == changes[23] and undone[-1] == changes[4]
+
+
+def test_project_undo_edits_method(saved):
+    before = list(saved.edits)
+    set_edits(saved, [])
+    assert saved.undo_edits() is True and saved.edits == before
+    assert saved.undo_edits() is False
+
+
+def test_undo_stack_is_saved_and_loaded(saved, tmp_path):
+    set_edits(saved, [{"type": "loop", "blend_frames": None}, {"type": "in_place", "axes": "xz"}])
+    set_edits(saved, [])
+    saved.save()
+    data = json.loads(settings(tmp_path).read_text(encoding="utf-8"))
+    assert data["undo_stack"] == [
+        [{"type": "speed", "factor": 2.0, "start": 10, "end": 20}, {"type": "mirror"}],
+        [{"type": "loop", "blend_frames": None}, {"type": "in_place", "axes": "xz"}],
+    ]
+    loaded = Project.load(tmp_path)
+    same(saved, loaded)
+    assert loaded.undo_stack == [
+        [Speed(2.0, 10, 20), Mirror()], [Loop(), InPlace("xz")]
+    ]
+    assert summarize(loaded)["undo_depth"] == 2
+    assert undo_edits(loaded) is True and loaded.edits == [Loop(), InPlace("xz")]
+    assert undo_edits(loaded) is True and loaded.edits == [Speed(2.0, 10, 20), Mirror()]
+
+
+def test_file_without_undo_stack_loads_with_empty_history(saved, tmp_path):
+    before = list(saved.edits)
+    data = json.loads(settings(tmp_path).read_text(encoding="utf-8"))
+    del data["undo_stack"]
+    settings(tmp_path).write_text(json.dumps(data), encoding="utf-8")
+    loaded = Project.load(tmp_path)
+    assert loaded.edits == before and loaded.undo_stack == []
+    assert summarize(loaded)["undo_depth"] == 0
+    assert undo_edits(loaded) is False
+
+
+def test_hostile_undo_stack_is_refused(saved, tmp_path):
+    data = json.loads(settings(tmp_path).read_text(encoding="utf-8"))
+    for bad in (
+        "x", {}, [{"type": "mirror"}], [["mirror"]], [[{"type": "delete"}]],
+        [[{"type": "trim", "start": 0, "end": 999}]], [[{"type": "loop", "blend_frames": None}]] * 21,
+        [[{"type": "mirror"}]] * 21,
+    ):
+        broken = dict(data, undo_stack=bad)
+        settings(tmp_path).write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(CameraFluxError):
+            Project.load(tmp_path)
 
 
 class Crash(BaseException):
@@ -349,6 +430,8 @@ def put(data, path, value):
     (("layers", 0, "versions", 0, "kind"), "ai"), (("layers", 0, "versions", 1, "score"), "x"),
     (("layers", 0, "start"), 31), (("contacts",), [{"joint": "Tail", "start": 0, "end": 2, "position": None}]),
     (("contacts", 0, "position"), [1, 2]), (("scores",), {"a": "b"}), (("scores",), {"likeness": 3}), (("scores",), {"likeness": {"total": 1}}), (("notes",), "x"), (("next_seed",), -1),
+    (("undo_stack",), "x"), (("undo_stack",), [{"type": "mirror"}]), (("undo_stack",), [["mirror"]]),
+    (("undo_stack",), [[{"type": "delete"}]]), (("undo_stack",), [[]] * 21),
 ])
 def test_hostile_settings_are_refused(saved, tmp_path, path, value):
     data = json.loads(settings(tmp_path).read_text())
@@ -461,6 +544,7 @@ def test_summary(saved):
     assert (layer["start"], layer["end"], layer["chosen"]) == (30, 60, 1)
     assert layer["versions"][0] == {"kind": "read", "score": saved.layers[0].versions[0].score}
     assert out["edits"] == [{"type": "speed", "factor": 2.0, "start": 10, "end": 20}, {"type": "mirror"}]
+    assert out["undo_depth"] == 0
     json.dumps(out)
 
 
@@ -603,6 +687,45 @@ def test_edits_command(saved, tmp_path, capfd):
     assert code == 0 and Project.load(tmp_path).edits == [Trim(0, 40)]
     assert (tmp_path / "motion_edited.bvh").is_file()
     assert run(capfd, tmp_path, "export")[0] == 0
+
+
+def test_undo_command_restores_edits_and_exports(saved, tmp_path, capfd):
+    file = tmp_path / "edits.json"
+    file.write_text(json.dumps([{"type": "trim", "start": 0, "end": 40}]))
+    assert run(capfd, tmp_path, "edits", file)[0] == 0
+    assert Project.load(tmp_path).edits == [Trim(0, 40)]
+    code, out, _ = run(capfd, tmp_path, "undo", "--progress-json")
+    lines = events(out)
+    assert code == 0 and [e["event"] for e in lines] == ["stage", "warning", "done"] and lines[0]["stage"] == 3
+    project = Project.load(tmp_path)
+    assert project.edits == [Speed(2.0, 10, 20), Mirror()] and project.undo_stack == []
+    assert lines[-1]["project"]["undo_depth"] == 0
+    assert "motion_edited.bvh" in lines[-1]["files"] and "motion.bvh" in lines[-1]["files"]
+    # undo again takes back one more change (to the state before fixture edits), then runs out
+    assert run(capfd, tmp_path, "undo", "--no-export", "--progress-json")[0] == 1
+
+
+def test_undo_command_works_after_multiple_edits_and_saves_without_export(saved, tmp_path, capfd):
+    first = saved.edits
+    for edits in ([{"type": "mirror"}], [], [{"type": "trim", "start": 0, "end": 40}]):
+        file = tmp_path / "edits.json"
+        file.write_text(json.dumps(edits))
+        assert run(capfd, tmp_path, "edits", file, "--no-export")[0] == 0
+    assert not (tmp_path / "motion.bvh").exists()
+    code, out, _ = run(capfd, tmp_path, "undo", "--no-export", "--progress-json")
+    assert code == 0 and events(out)[-1]["files"] == []
+    project = Project.load(tmp_path)
+    assert project.edits == [] and project.undo_stack == [first, [Mirror()]]
+    assert not (tmp_path / "motion.bvh").exists()
+
+
+def test_undo_command_with_nothing_to_undo_is_a_friendly_error(saved, tmp_path, capfd):
+    before = settings(tmp_path).read_bytes()
+    code, out, err = run(capfd, tmp_path, "undo", "--progress-json")
+    assert code == 1 and events(out)[-1]["event"] == "error" and "nothing to undo" in events(out)[-1]["text"]
+    assert "Traceback" not in err and settings(tmp_path).read_bytes() == before
+    code, out, err = run(capfd, tmp_path, "undo")
+    assert code == 1 and "nothing to undo" in err.lower() and not (tmp_path / "motion.bvh").exists()
 
 
 @pytest.mark.parametrize("args", [

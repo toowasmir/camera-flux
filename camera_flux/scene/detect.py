@@ -478,9 +478,14 @@ def detect_scene(motion: Motion, evidence: Evidence | None = None, intrinsics: n
             reversal = _velocity_reverses(hips_velocity_xz, start, end, fps)
             wall_like = (sole_y > WALL_PUSH_MIN_HEIGHT and duration < WALL_BRIEF_S
                          and offset >= 0.20 and (consistent or reversal))
-            if wall_like and not (sustained and support_ok and supported):
+            # A short supported landing on a raised surface (both feet at a similar
+            # height, no push-off reversal) is a step, not a vertical wall push.
+            bank_landing = bool(wall_like and supported and other_near and duration >= 0.15 and not reversal)
+            if wall_like and not ((sustained and support_ok and supported) or bank_landing):
                 category = "wall"
             elif explicit or ((sustained or duration >= 0.20) and supported and support_ok):
+                category = "step"
+            elif bank_landing:
                 category = "step"
             else:
                 continue  # transient airborne foot (e.g. jump apex)

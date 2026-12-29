@@ -10,6 +10,7 @@ import pytest
 
 from camera_flux.export import write_bvh
 from camera_flux.retarget import (
+    EXPORT_PRESETS,
     RetargetReport,
     auto_map_bones,
     apply_to_character,
@@ -195,7 +196,13 @@ def _make_rig(
     }
 
 
-def _make_soma_bvh(tmp_path: Path, frames: int = 8) -> Path:
+def _make_soma_bvh(
+    tmp_path: Path,
+    frames: int = 8,
+    *,
+    bounce: bool = False,
+    root_yaw: bool = False,
+) -> Path:
     names = [
         "Hips", "Spine1", "Spine2", "Chest", "Neck1", "Neck2", "Head",
         "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
@@ -222,6 +229,10 @@ def _make_soma_bvh(tmp_path: Path, frames: int = 8) -> Path:
         rots[t, 8] = rot_z(30.0) @ rot_y(15.0)
         root_pos[t, 0] = 0.05 * t
         root_pos[t, 2] = 0.03 * t
+        if bounce:
+            root_pos[t, 1] = 0.95 + 0.30 * np.sin(np.pi * t / max(1, frames - 1))
+        if root_yaw:
+            rots[t, 0] = rot_y(45.0 * t / max(1, frames - 1))
     m = Motion(
         fps=30.0,
         joint_names=np.array(names),
@@ -411,6 +422,102 @@ def test_heading_alignment_backwards_sideways_and_lying_down(tmp_path: Path) -> 
     np.testing.assert_allclose(q_keep, np.eye(3), atol=1e-6)
 
 
+def test_in_place_zeros_horizontal_root_keeps_bounce_and_rotations(tmp_path: Path) -> None:
+    bvh_path = _make_soma_bvh(tmp_path, frames=12, bounce=True, root_yaw=True)
+    src = parse_motion_bvh(bvh_path)
+    rig = _make_rig("mixamo")
+    mapping, spine_chain, neck_chain = auto_map_bones(rig["bones"])
+    left, fwd, up = validate_mapping(rig["bones"], mapping, spine_chain, neck_chain)
+    args = (src, rig, mapping, spine_chain, neck_chain, left, fwd, up)
+
+    out_norm = compute_retarget_data(*args)
+    out_ip = compute_retarget_data(*args, in_place=True)
+    assert out_ip[0] == out_norm[0]
+    assert out_ip[1] == out_norm[1]
+    # All bone rotations (including hips facing yaw) are identical.
+    np.testing.assert_allclose(out_ip[2], out_norm[2], atol=1e-12)
+    hips_norm, hips_ip = out_norm[3], out_ip[3]
+
+    # Horizontal (Blender XY) root travel is removed in-place.
+    assert float(np.ptp(hips_ip[:, 0])) < 1e-7
+    assert float(np.ptp(hips_ip[:, 1])) < 1e-7
+    assert float(np.ptp(hips_norm[:, 0])) > 0.05
+    assert float(np.ptp(hips_norm[:, 1])) > 0.05
+
+    # Vertical bounce/jump trajectory is preserved and non-trivial.
+    np.testing.assert_allclose(hips_ip[:, 2], hips_norm[:, 2], atol=1e-7)
+    assert float(np.ptp(hips_ip[:, 2])) > 0.1
+
+    # Root facing rotation is preserved (hips yaw changes over time).
+    anim_bones, hips_bone = out_ip[0], out_ip[1]
+    hi = anim_bones.index(hips_bone)
+    assert float(np.max(np.abs(out_ip[2][:, hi] - out_ip[2][0, hi]))) > 0.01
+
+
+def test_invalid_preset_raises(tmp_path: Path) -> None:
+    assert EXPORT_PRESETS == ("blender", "unity", "unreal")
+    with pytest.raises(CameraFluxError, match="preset"):
+        apply_to_character(
+            tmp_path / "motion.bvh",
+            tmp_path / "hero.fbx",
+            tmp_path / "out.fbx",
+            tmp_path / "blender.exe",
+            preset="gltf",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "flags,expected_preset,expected_in_place",
+    [
+        (["--preset", "unity", "--in-place"], "unity", True),
+        (["--preset", "unreal"], "unreal", False),
+        (["--preset", "blender"], "blender", False),
+        ([], "blender", False),
+    ],
+)
+def test_cli_preset_and_in_place_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected_preset: str,
+    expected_in_place: bool,
+) -> None:
+    fake_blender = tmp_path / "blender.exe"
+    fake_blender.write_bytes(b"fake")
+    monkeypatch.setattr("camera_flux.retarget.find_blender", lambda explicit=None: fake_blender)
+    captured: dict = {}
+
+    def _fake_apply(m, c, o, b, **kw):
+        captured.update(kw)
+        return RetargetReport(
+            pairs=[], unmapped=[], scale=1.0, armature_name="A", action_name="m",
+            preset=kw.get("preset", "blender"), in_place=kw.get("in_place", False),
+        )
+
+    monkeypatch.setattr("camera_flux.retarget.apply_to_character", _fake_apply)
+    rc = retarget_main([str(tmp_path / "motion.bvh"), str(tmp_path / "hero.fbx"), *flags])
+    assert rc == 0
+    assert captured["preset"] == expected_preset
+    assert captured["in_place"] is expected_in_place
+
+
+def test_retarget_report_defaults_and_preset_formatting() -> None:
+    rep = RetargetReport(pairs=[], unmapped=[], scale=1.0, armature_name="A", action_name="m")
+    assert rep.preset == "blender"
+    assert rep.in_place is False
+    default_txt = rep.format_short()
+    assert "preset" not in default_txt.lower()
+    assert "in-place" not in default_txt.lower()
+
+    rep2 = RetargetReport(
+        pairs=[], unmapped=[], scale=1.0, armature_name="A", action_name="m",
+        preset="unity", in_place=True,
+    )
+    txt = rep2.format_short()
+    assert "unity" in txt.lower()
+    assert "in-place" in txt.lower()
+
+
 def test_retarget_report_short_format() -> None:
     rep = RetargetReport(
         pairs=[("Hips", "mixamorig:Hips"), ("LeftArm", "mixamorig:LeftArm")],
@@ -537,3 +644,52 @@ def test_biped_no_sep_and_trailing_numbers() -> None:
     warns = _optional_bone_warnings({"hips": "Hips"})
     assert len(warns) == 3
     assert all(w.endswith(".") for w in warns)
+
+
+def test_retarget_report_simplify_default_and_validation(tmp_path: Path) -> None:
+    rep = RetargetReport(pairs=[], unmapped=[], scale=1.0, armature_name="A", action_name="m")
+    assert rep.simplify == 0.0
+    assert "simplify" not in rep.format_short().lower()
+    rep2 = RetargetReport(
+        pairs=[], unmapped=[], scale=1.0, armature_name="A", action_name="m", simplify=0.5
+    )
+    assert rep2.simplify == 0.5
+    assert "simplify" in rep2.format_short().lower()
+
+    for bad in (True, np.bool_(True), -0.1, 1.1, float("nan"), float("inf"), 10**400, "0.5", None):
+        with pytest.raises(CameraFluxError, match="simplify"):
+            apply_to_character(
+                tmp_path / "motion.bvh",
+                tmp_path / "hero.fbx",
+                tmp_path / "out.fbx",
+                tmp_path / "blender.exe",
+                simplify=bad,  # type: ignore[arg-type]
+            )
+
+
+def test_cli_simplify_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_blender = tmp_path / "blender.exe"
+    fake_blender.write_bytes(b"fake")
+    monkeypatch.setattr("camera_flux.retarget.find_blender", lambda explicit=None: fake_blender)
+    captured: dict = {}
+
+    def _fake_apply(m, c, o, b, **kw):
+        captured.update(kw)
+        return RetargetReport(
+            pairs=[], unmapped=[], scale=1.0, armature_name="A", action_name="m",
+            simplify=kw.get("simplify", 0.0),
+        )
+
+    monkeypatch.setattr("camera_flux.retarget.apply_to_character", _fake_apply)
+    rc = retarget_main([str(tmp_path / "motion.bvh"), str(tmp_path / "hero.fbx"), "--simplify", "0.4"])
+    assert rc == 0
+    assert captured["simplify"] == pytest.approx(0.4)
+    assert captured["preset"] == "blender"
+
+
+def test_cli_invalid_simplify_returns_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_blender = tmp_path / "blender.exe"
+    fake_blender.write_bytes(b"fake")
+    monkeypatch.setattr("camera_flux.retarget.find_blender", lambda explicit=None: fake_blender)
+    rc = retarget_main([str(tmp_path / "motion.bvh"), str(tmp_path / "hero.fbx"), "--simplify", "2.0"])
+    assert rc == 1

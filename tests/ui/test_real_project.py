@@ -121,6 +121,38 @@ def test_open_choose_and_edit_a_real_result(window):
     _together(w, folder)
 
 
+def test_new_edits_round_trip_and_undo_restores_the_earlier_edits(window):
+    w = window
+    folder = make_real_result(w.root)
+    assert w.post("/api/result", {"id": "clip"})[0] == 200
+    assert w.get("/api/project")["undo_depth"] == 0
+
+    edits = [
+        {"type": "loop", "blend_frames": None},
+        {"type": "in_place", "axes": "xz"},
+        {"type": "style", "energy": 1.2, "lean": 0.1, "arm_spread": 0.05, "head_pitch": -0.05},
+    ]
+    assert w.post("/api/project/edits", {"edits": edits})[0] == 200
+    done = w.finished()
+    assert done["state"] == "done", done["error"][-1500:]
+    view = w.get("/api/project")
+    assert view["edits"] == edits and view["undo_depth"] == 1
+    assert "motion_edited.bvh" in [f["name"] for f in done["files"]]
+    _together(w, folder)
+
+    assert w.post("/api/project/undo", {})[0] == 200
+    done = w.finished()
+    assert done["state"] == "done", done["error"][-1500:]
+    view = w.get("/api/project")
+    assert view["edits"] == [] and view["undo_depth"] == 0
+    assert w.raw("GET", "/api/edited.json")[0] == 404
+    _together(w, folder)
+
+    assert w.post("/api/project/undo", {})[0] == 200
+    done = w.finished()
+    assert done["state"] == "failed" and "nothing to undo" in done["error"].lower()
+
+
 def test_a_half_written_export_is_repaired_on_opening(window):
     w = window
     folder = make_real_result(w.root)

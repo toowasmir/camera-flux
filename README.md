@@ -44,7 +44,8 @@ A finished result can be changed without reading the video again. Under the pict
 
 - **Another version:** for each part made by AI you can choose between several versions and the movement as it was read from the video.
 - **Make a part again:** select any part of up to 8 seconds and let the AI make it anew: only the legs, or the whole body.
-- **Speed, jump height, softer landing, mirror, cut:** written to `motion_edited.*`; the first files stay.
+- **Speed, jump height, softer landing, mirror, cut, seamless loop, in-place, style (energy/lean/arm spread/head pitch), adaptive smooth, and undo:** written to `motion_edited.*`; the first files stay, and edits can be undone step by step.
+- **Extend, join & guided editing:** lengthen a clip before/after its ends, bridge two clips together, or guide motion with pose pins, 3D hand/foot targets, and 2D root waypoints (uses local Kimodo when available, with a smooth CPU fallback).
 
 Results of version 0.2 can be opened, but not changed.
 
@@ -52,7 +53,13 @@ Results of version 0.2 can be opened, but not changed.
 
 ### Put it on my character
 
-Choose an FBX, GLB, VRM or Blender file that has a skeleton. The bones are recognised by their names (Mixamo, Unreal mannequin, Unity and generic names, VRM, Rigify deform bones). The result is a new FBX file; your character file is not changed. Needs Blender 4.5 or newer.
+Choose an FBX, GLB, VRM or Blender file that has a skeleton, pick an export preset (**Blender**, **Unity**, or **Unreal**), and optionally toggle **In-Place** (removes horizontal root travel while keeping jumps). The bones are recognised by their names (Mixamo, Unreal mannequin, Unity and generic names, VRM, Rigify deform bones). The result is a new FBX file; your character file is not changed. Needs Blender 4.5 or newer.
+
+You can also run extraction and character retargeting in a single command:
+
+```powershell
+.venv\Scripts\python.exe main.py clip.mp4 --character hero.glb --preset unity --loop --in-place
+```
 
 ![Six moments of a fence vault: the video above, the same movement on a sample character below](docs/images/character.jpg)
 
@@ -64,7 +71,7 @@ Choose an FBX, GLB, VRM or Blender file that has a skeleton. The bones are recog
 
 How far off is it? We covered visible legs in six test clips and compared: the first guess of the pose model was 18 cm away from the legs on average, the version that the program chooses 20 cm, the best of its versions 18 cm. So the AI does not know better where the legs were; what it adds is steps that look right. If a part looks wrong, choose another version or the movement as it was read.
 
-**Understanding the video and your wish (optional, off by default).** A vision model looks at a few still pictures, marks when hands and feet touch something, and turns your request into changes from a fixed list: cut, faster or slower, mirror, jump height, softer landing. If you want something that is not in the list, it tells you so.
+**Understanding the video and your wish (optional, off by default).** A vision model looks at a few still pictures, marks when hands and feet touch something, and turns your request into changes from a fixed list: cut, faster or slower, mirror, jump height, softer landing, loop, in-place, and style. If you want something that is not in the list, it tells you so.
 
 | AI | What you need | Where the pictures go |
 | --- | --- | --- |
@@ -148,8 +155,9 @@ On the first run, `camera-flux` reads the manifests in `camera_flux/*/weights.js
 | `weights/sam2.1-hiera-base-plus/` | `facebook/sam2.1-hiera-base-plus` (Hugging Face) | 5 | 308.5 MB | Apache-2.0 |
 | `weights/kimodo/` *(not with `--no-fill`)* | `nvidia/Kimodo-SOMA-RP-v1.2` (Hugging Face) | 7 | 1.13 GB | NVIDIA Open Model License |
 | `weights/vitmatte-small/` *(optional)* | `hustvl/vitmatte-small-composition-1k` (Hugging Face) | 3 | 98.5 MB | Tagged Apache-2.0; training data terms disputed |
+| `weights/depth-anything-v2-small/` *(optional, `--depth-scene`)* | `depth-anything/Depth-Anything-V2-Small-hf` (Hugging Face) | 3 | 94.6 MB | Apache-2.0 |
 
-Total default download: **8.40 GiB (9.02 GB, 23 files)**. Adding `--refiner vitmatte` downloads an extra **98.5 MB**.
+Total default download: **8.40 GiB (9.02 GB, 23 files)**. Adding `--refiner vitmatte` downloads an extra **98.5 MB**; adding `--depth-scene` downloads an extra **94.6 MB**.
 
 - The interactive prompt asks `Accept these licences and download the weights? [y/N]:`. Pass `--yes` to accept without prompting (for scripts or non-interactive terminals).
 - Downloads resume if interrupted and are verified by exact byte size and SHA-256 (results are cached in `weights/.verified.json` so later runs do not re-hash all weights).
@@ -175,6 +183,15 @@ Total default download: **8.40 GiB (9.02 GB, 23 files)**. Adding `--refiner vitm
 | `--ai-url` | Ollama on this PC | Address of the model server for `--ai local`. |
 | `--request` | | What should be different (needs `--ai`). |
 | `--plan` | | Use a `plan.json` made earlier. Sends nothing. |
+| `--scene` | *(auto)* | Load a custom `scene.json` instead of auto-detecting contacts. |
+| `--no-scene` | off | Skip automatic scene/contact detection. |
+| `--depth-scene` | off | Also estimate static 3D background planes using optional Depth Anything V2 Small (Apache-2.0, ~95 MB). |
+| `--character` | off | Immediately retarget the finished animation onto your character file (`.fbx`, `.glb`, `.vrm`, `.blend`). |
+| `--preset` | `blender` | Character FBX export preset: `blender`, `unity`, or `unreal` (used with `--character`). |
+| `--loop` | off | Make the finished animation loop seamlessly (`motion_edited.*`). |
+| `--in-place` | off | Remove horizontal root travel (for in-place game cycles). |
+| `--smooth [0.5]` | off | Adaptive geodesic motion smoothing (`0.0`–`1.0`) preserving grounded foot contacts. |
+| `--simplify` | `0.0` | Error-bounded FBX keyframe reduction (`0.0`–`1.0`) for cleaner hand-editable curves in Blender. |
 | `--focal-mm` | *(auto)* | 35 mm equivalent focal length. |
 | `--refiner` | `guided` | Matte edge refiner: `guided` or `vitmatte`. |
 | `--blender` | *(auto-detect)* | Path to Blender 4.5 or newer for FBX export. |
@@ -201,7 +218,22 @@ Total default download: **8.40 GiB (9.02 GB, 23 files)**. Adding `--refiner vitm
 .venv\Scripts\python.exe -m camera_flux.project output\clip show            # parts, versions, scores
 .venv\Scripts\python.exe -m camera_flux.project output\clip choose 0 2      # part 0, version 2 (version 0: as read from the video)
 .venv\Scripts\python.exe -m camera_flux.project output\clip redo 1.2 2.4    # make seconds 1.2 to 2.4 again
+.venv\Scripts\python.exe -m camera_flux.project output\clip undo            # undo the last edit step
 ```
+
+### Local MCP server (for Claude Desktop, Cursor, Windsurf, VS Code)
+
+`camera-flux` ships a zero-dependency local stdio MCP server (14 tools) so your own AI assistant can inspect results, edit motion (`loop`, `in_place`, `style`, `smooth`, `undo`), extend/join/guide clips (`guide_motion`), render offline Blender PBR showcases (`render_showcase`), and retarget onto your character with optional keyframe simplification — all running locally on your PC:
+
+```powershell
+# Print a ready-to-paste MCP client configuration snippet
+.venv\Scripts\python.exe -m camera_flux.mcp --print-config
+
+# Start the stdio MCP server (normally launched automatically by your MCP client)
+.venv\Scripts\python.exe -m camera_flux.mcp
+```
+
+Pass `--no-images` to block preview image frames from leaving the server, and `--allow-root <folder>` to restrict file access to specific directories. All GPU jobs are serialized automatically (one at a time).
 
 ### Blender add-on
 
@@ -219,7 +251,7 @@ makes a zip in `dist\`. In Blender choose **Edit → Preferences → Get Extensi
 
 ### Unity and Unreal Engine
 
-Neither Unity nor Unreal imports `.bvh` natively, so use `motion.fbx` (and `mask.mp4` as a greyscale alpha/opacity texture if needed). Both engines require retargeting from the 77-joint SOMA skeleton (for example, to a Unity Humanoid rig or an Unreal Engine IK Rig / Mannequin).
+Neither Unity nor Unreal imports `.bvh` natively, so use `motion.fbx` or the retargeted character FBX (`--preset unity` / `--preset unreal` in the window, CLI, or MCP; `mask.mp4` can be used as a greyscale alpha/opacity texture if needed). The `unity` and `unreal` FBX presets are verified by re-importing in Blender 5.3.1, **not yet tested inside Unity or Unreal Engine directly** — please report any axis or scale quirks you encounter.
 
 ## Filming tips and limitations
 
@@ -265,7 +297,8 @@ Peak VRAM in use on the machine was about **5 GB**, including the desktop.
 - `camera_flux/video/` — decodes and resamples input video via OpenCV (`work.avi`, max side 1920), streams frames, and writes VP9 `mask.mp4`.
 - `camera_flux/pose/` — detects and tracks the actor (YOLOX-X + ByteTrack), estimates 77-joint SOMA motion and camera (GEM-X + SOMA-X), and removes slow floor drift.
 - `camera_flux/fill/` — fills spans with hidden legs (NVIDIA Kimodo, small copied part in `camera_flux/_vendor/kimodo/`).
-- `camera_flux/understand/`, `camera_flux/edit.py` — the optional AI: picture sheets, providers, checked answers, and the changes to the movement.
+- `camera_flux/understand/`, `camera_flux/edit.py`, `camera_flux/motion_ops.py` — the optional AI (picture sheets, providers, checked answers), non-destructive edits (`loop`, `in_place`, `style`, etc.), and clip composition (`extend`, `join`).
+- `camera_flux/mcp/` — zero-dependency local stdio MCP server with 12 tools, GPU job serialization, and path guards (`python -m camera_flux.mcp`).
 - `camera_flux/scene/` — detects scene surfaces (`floor`, `fence`, `wall`, `step`, `prop`) and real hand/foot contacts, writes/validates `scene.json`, and measures contact error.
 - `camera_flux/likeness.py`, `camera_flux/refine/` — compare the movement with the video, lock real scene contacts, and correct the motion.
 - `camera_flux/project.py` — keeps what is needed to change a result later (hidden folder `.project` in the output folder).

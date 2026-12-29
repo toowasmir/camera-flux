@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import math
+import numbers
 import os
 import re
 import subprocess
@@ -365,8 +366,32 @@ def run_blender(
     return proc
 
 
-def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None:
-    """Export ``motion`` and ``camera`` (static or moving) to an FBX file via Blender subprocess."""
+def _validate_simplify(value: object) -> float:
+    """Validate the optional FBX keyframe-reduction amount in [0, 1]."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise CameraFluxError("simplify must be a number from 0.0 to 1.0.")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        raise CameraFluxError("simplify must be a finite number from 0.0 to 1.0.") from None
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        raise CameraFluxError(f"simplify must be a number from 0.0 to 1.0 (got {value!r}).")
+    return number
+
+
+def write_fbx(
+    motion: Motion,
+    camera: Camera,
+    path: Path,
+    blender: Path,
+    simplify: float = 0.0,
+) -> None:
+    """Export ``motion`` and ``camera`` (static or moving) to an FBX file via Blender subprocess.
+
+    ``simplify`` (0.0 to 1.0) optionally reduces the exported keyframes with
+    error-bounded Douglas-Peucker decimation. Default ``0.0`` keeps 0.6.0 behavior.
+    """
+    simplify_value = _validate_simplify(simplify)
     out_path = Path(path)
     blender_exe = validate_blender_exe(blender)
     if not _SCRIPT_PATH.is_file():
@@ -413,6 +438,7 @@ def write_fbx(motion: Motion, camera: Camera, path: Path, blender: Path) -> None
                 "sentinel_path": str(sentinel_path),
                 "fps": motion_fps,
                 "frame_count": int(len(motion.rotations)),
+                "simplify": simplify_value,
                 "camera": camera_cfg,
             }
             write_job_json(job_path, job)

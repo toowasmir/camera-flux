@@ -92,7 +92,7 @@ def test_new_requests_need_cookie_and_origin(window):
     make_result(w.root, "old")
     for path in ("/api/results", "/api/project", "/api/edited.json"):
         assert w.raw("GET", path, cookie=None)[0] == 403
-    for path in ("/api/result", "/api/project/choose", "/api/project/redo", "/api/project/edits", "/api/queue/remove"):
+    for path in ("/api/result", "/api/project/choose", "/api/project/redo", "/api/project/edits", "/api/project/undo", "/api/queue/remove"):
         assert w.raw("POST", path, {"id": "old"}, headers={"Origin": "http://evil.example"})[0] == 403
         assert w.raw("POST", path, b"[1", headers={"Content-Type": "application/json"})[0] == 400
         assert w.raw("POST", path, b"[" * 100_000)[0] == 400
@@ -160,6 +160,17 @@ def test_edits_go_in_the_form_of_a_plan_and_edited_json_appears(window):
     assert w.raw("GET", "/api/edited.json") == (200, b'{"v": "edited"}')
     assert "motion_edited.bvh" in [f["name"] for f in done["files"]]
     assert not list(w.state.temp_dir.glob("edits-*"))
+
+
+def test_undo_runs_the_project_command(window):
+    w = window()
+    _open(w)
+    status, job = w.post("/api/project/undo", {})
+    assert status == 200, job
+    assert job["kind"] == "change" and job["state"] == "running"
+    done = w.finished()
+    assert done["state"] == "done"
+    assert json.loads((w.root / "change-args.json").read_text()) == ["undo"]
 
 
 @pytest.mark.parametrize(
@@ -232,7 +243,7 @@ def test_character_on_an_older_result_and_after_a_failed_change(window, tmp_path
     standin.write_text("import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_bytes(b'x')\n", encoding="utf-8")
     w = window(
         blender_finder=lambda: tmp_path / "blender.exe",
-        character_cmd_builder=lambda bvh, character, out, blender: [sys.executable, str(standin), str(out)],
+        character_cmd_builder=lambda bvh, character, out, blender, **options: [sys.executable, str(standin), str(out)],
     )
     folder = _open(w)
     w.change_mode = "fail"

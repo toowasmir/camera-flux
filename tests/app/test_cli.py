@@ -53,6 +53,9 @@ def _make_pose_result(frames: int = 4) -> Any:
     return types.SimpleNamespace(motion=motion, track=track, camera=camera, confidence=None)
 
 
+_UNSET = object()
+
+
 def _install_standins(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -204,15 +207,14 @@ def _install_standins(
         vitmatte: bool = False,
         assume_yes: bool = False,
         fill: bool = True,
+        depth=_UNSET,
         on_stage_start=None,
         on_progress=None,
     ) -> None:
-        calls.append(
-            (
-                "ensure_weights",
-                {"weights_dir": weights_dir, "vitmatte": vitmatte, "assume_yes": assume_yes, "fill": fill},
-            )
-        )
+        payload = {"weights_dir": weights_dir, "vitmatte": vitmatte, "assume_yes": assume_yes, "fill": fill}
+        if depth is not _UNSET:
+            payload["depth"] = depth
+        calls.append(("ensure_weights", payload))
         maybe_fail("ensure_weights")
 
     fake_models.ensure_weights = ensure_weights
@@ -235,9 +237,18 @@ def _install_standins(
         maybe_fail("write_camera_json")
         path.write_text("new-camera", encoding="utf-8")
 
-    def write_fbx(motion: Motion, camera: Camera, path: Path, blender_path: Path) -> None:
+    def write_fbx(motion: Motion, camera: Camera, path: Path, blender_path: Path, simplify: float = 0.0) -> None:
         calls.append(
-            ("write_fbx", {"motion": motion, "camera": camera, "path": path, "blender": blender_path})
+            (
+                "write_fbx",
+                {
+                    "motion": motion,
+                    "camera": camera,
+                    "path": path,
+                    "blender": blender_path,
+                    "simplify": simplify,
+                },
+            )
         )
         maybe_fail("write_fbx")
         path.write_bytes(b"new-fbx")
@@ -1038,3 +1049,83 @@ def test_work_disk_space_check_stops_before_prepare_video(
 
 
 
+
+
+def test_parser_accepts_smooth_simplify_and_depth_scene_flags() -> None:
+    parser = cli.build_parser()
+    default = parser.parse_args(["video.mp4"])
+    assert default.smooth is None and default.simplify == 0.0 and default.depth_scene is False
+    bare_smooth = parser.parse_args(["video.mp4", "--smooth"])
+    assert bare_smooth.smooth == 0.5
+    explicit = parser.parse_args(
+        ["video.mp4", "--smooth", "0.25", "--simplify", "0.4", "--depth-scene"]
+    )
+    assert explicit.smooth == 0.25 and explicit.simplify == 0.4 and explicit.depth_scene is True
+
+
+@pytest.mark.parametrize("flag", ["--smooth", "--simplify"])
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "-0.01", "1.01"])
+def test_invalid_smooth_and_simplify_rejected_before_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, flag: str, bad: str
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    _install_standins(monkeypatch, calls=calls, frames=1)
+
+    assert cli.main([str(video), "-o", str(tmp_path / "out"), f"{flag}={bad}"]) == 1
+    assert calls == []
+    err = capsys.readouterr().err
+    assert flag in err and "0.0 and 1.0" in err
+
+
+def test_depth_scene_and_no_scene_conflict_fails_early(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    _install_standins(monkeypatch, calls=calls, frames=1)
+
+    assert cli.main([str(video), "-o", str(tmp_path / "out"), "--depth-scene", "--no-scene"]) == 1
+    assert calls == []
+    err = capsys.readouterr().err
+    assert "--depth-scene" in err and "--no-scene" in err and "not both" in err
+
+
+def test_simplify_is_forwarded_to_fbx_and_character(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    character = tmp_path / "hero.fbx"
+    character.write_bytes(b"character")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    _install_standins(monkeypatch, calls=calls, blender=tmp_path / "blender.exe", frames=2)
+
+    import camera_flux.retarget as retarget
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_apply(motion_bvh, character_path, out, blender, **options):
+        seen.append({"motion_bvh": motion_bvh, "out": out, "options": options})
+        Path(out).write_bytes(b"character-fbx")
+        return types.SimpleNamespace(format_short=lambda: "Retargeted 20 bones.")
+
+    monkeypatch.setattr(retarget, "apply_to_character", fake_apply)
+    code = cli.main(
+        [
+            str(video),
+            "-o",
+            str(tmp_path / "out"),
+            "--character",
+            str(character),
+            "--simplify",
+            "0.35",
+        ]
+    )
+    assert code == 0
+    fbx_calls = [data for name, data in calls if name == "write_fbx"]
+    assert fbx_calls and fbx_calls[0]["simplify"] == 0.35
+    assert seen and seen[0]["options"]["simplify"] == 0.35
+    assert (tmp_path / "out" / "motion.fbx").is_file()

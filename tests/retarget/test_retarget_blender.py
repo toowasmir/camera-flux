@@ -170,6 +170,7 @@ arm = [o for o in scene.objects if o.type == "ARMATURE"][0]
 meshes = [o for o in scene.objects if o.type == "MESH"]
 act = arm.animation_data.action if arm.animation_data else None
 xs = []
+key_counts = []
 if act is not None:
     if hasattr(act, "layers"):
         for l in act.layers:
@@ -177,9 +178,11 @@ if act is not None:
                 for bag in st.channelbags:
                     for fc in bag.fcurves:
                         xs.extend(float(kp.co.x) for kp in fc.keyframe_points)
+                        key_counts.append(len(fc.keyframe_points))
     elif hasattr(act, "fcurves"):
         for fc in act.fcurves:
             xs.extend(float(kp.co.x) for kp in fc.keyframe_points)
+            key_counts.append(len(fc.keyframe_points))
 
 bone_names = [b.name for b in arm.data.bones]
 rest_heads = {b.name: list(arm.matrix_world @ b.head_local) for b in arm.data.bones}
@@ -213,6 +216,7 @@ out = {
     "mesh_count": len(meshes),
     "action_name": act.name if act else None,
     "key_range": [min(xs), max(xs)] if xs else None,
+    "key_counts": key_counts,
     "fps": float(scene.render.fps) / float(scene.render.fps_base),
     "anim_heads": anim_heads,
     "mesh_min_z": mesh_min_z,
@@ -839,6 +843,146 @@ def test_retarget_external_texture_is_embedded_and_nothing_else_is_written(tmp_p
     assert texture.read_bytes() in out_fbx.read_bytes()
 
 
+@pytest.mark.parametrize("preset", ["blender", "unity", "unreal"])
+def test_retarget_export_presets_reimport_cleanly(tmp_path: Path, preset: str) -> None:
+    """Every engine export preset writes an FBX that re-imports with armature, mesh, and keys."""
+    blender = _blender_exe()
+    build_script = tmp_path / "build_char.py"
+    build_script.write_text(_BUILD_CHAR_SCRIPT, encoding="utf-8")
+    inspect_script = tmp_path / "inspect_rt.py"
+    inspect_script.write_text(_INSPECT_RETARGET_SCRIPT, encoding="utf-8")
+    bones_cfg, cmap = _build_char_bones("mixamo")
+
+    char_path = tmp_path / f"char_{preset}.fbx"
+    _run_py(
+        blender,
+        build_script,
+        {
+            "bones": bones_cfg,
+            "hips": cmap["hips"],
+            "foot_l": cmap["left_foot"],
+            "foot_r": cmap["right_foot"],
+            "out_path": str(char_path),
+        },
+        tmp_path,
+        f"build_preset_{preset}",
+    )
+
+    bvh_path = _make_dance_or_jump_bvh(tmp_path, folder_name=f"preset_{preset}")
+    src = parse_motion_bvh(bvh_path)
+    frames = src.world_pos.shape[0]
+    out_fbx = tmp_path / f"out_{preset}.fbx"
+    report = apply_to_character(bvh_path, char_path, out_fbx, blender, preset=preset)
+    assert report.preset == preset
+    assert report.in_place is False
+    if preset != "blender":
+        assert preset in report.format_short().lower()
+
+    out_json = tmp_path / f"res_preset_{preset}.json"
+    track = [cmap["hips"], cmap["left_uarm"], cmap["left_foot"], cmap["right_foot"]]
+    _run_py(
+        blender,
+        inspect_script,
+        {
+            "fbx_path": str(out_fbx),
+            "frames": frames,
+            "track_bones": track,
+            "out_json": str(out_json),
+        },
+        tmp_path,
+        f"ins_preset_{preset}",
+    )
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["mesh_count"] > 0
+    assert data["key_range"] == [1.0, float(frames)]
+    assert data["action_name"] == f"preset_{preset}"
+    assert len(data["bone_names"]) == len(bones_cfg)
+    assert abs(data["fps"] - src.fps) < 1e-3
+    hips = np.array([data["anim_heads"][t][cmap["hips"]] for t in range(frames)])
+    assert float(np.linalg.norm(hips[-1] - hips[0])) > 0.05
+    # Mesh and armature are present and animated (limb vertices move relative to frame 0).
+    f0 = np.array(data["anim_heads"][0][cmap["left_uarm"]])
+    f_last = np.array(data["anim_heads"][-1][cmap["left_uarm"]])
+    assert float(np.linalg.norm(f_last - f0)) > 0.01
+
+
+def test_retarget_in_place_zeros_horizontal_travel_keeps_jump(tmp_path: Path) -> None:
+    """in_place=True removes horizontal root travel while keeping vertical jump and rotations."""
+    blender = _blender_exe()
+    build_script = tmp_path / "build_char.py"
+    build_script.write_text(_BUILD_CHAR_SCRIPT, encoding="utf-8")
+    inspect_script = tmp_path / "inspect_rt.py"
+    inspect_script.write_text(_INSPECT_RETARGET_SCRIPT, encoding="utf-8")
+    bones_cfg, cmap = _build_char_bones("mixamo")
+
+    char_path = tmp_path / "jumper.fbx"
+    _run_py(
+        blender,
+        build_script,
+        {
+            "bones": bones_cfg,
+            "hips": cmap["hips"],
+            "foot_l": cmap["left_foot"],
+            "foot_r": cmap["right_foot"],
+            "out_path": str(char_path),
+        },
+        tmp_path,
+        "build_in_place",
+    )
+    jump_bvh = _make_dance_or_jump_bvh(tmp_path, folder_name="in_place_jump", jump=True)
+    src = parse_motion_bvh(jump_bvh)
+    frames = src.world_pos.shape[0]
+    track = [cmap["hips"], cmap["left_uarm"], cmap["left_thigh"], cmap["right_uarm"]]
+
+    out_normal = tmp_path / "normal.fbx"
+    rep_normal = apply_to_character(jump_bvh, char_path, out_normal, blender)
+    assert rep_normal.in_place is False
+
+    out_ip = tmp_path / "in_place.fbx"
+    rep_ip = apply_to_character(jump_bvh, char_path, out_ip, blender, in_place=True)
+    assert rep_ip.in_place is True
+    assert "in-place" in rep_ip.format_short().lower()
+
+    def _inspect(fbx: Path, label: str) -> dict:
+        out_json = tmp_path / f"res_{label}.json"
+        _run_py(
+            blender,
+            inspect_script,
+            {
+                "fbx_path": str(fbx),
+                "frames": frames,
+                "track_bones": track,
+                "out_json": str(out_json),
+            },
+            tmp_path,
+            f"ins_{label}",
+        )
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+    dn = _inspect(out_normal, "in_place_normal")
+    di = _inspect(out_ip, "in_place_true")
+
+    hips_n = np.array([dn["anim_heads"][t][cmap["hips"]] for t in range(frames)])
+    hips_i = np.array([di["anim_heads"][t][cmap["hips"]] for t in range(frames)])
+
+    horiz_i = np.linalg.norm(hips_i[:, :2] - hips_i[0, :2], axis=1)
+    assert float(horiz_i.max()) < 1e-3, f"in-place horizontal travel {horiz_i.max():.4f} m"
+    horiz_n = np.linalg.norm(hips_n[:, :2] - hips_n[0, :2], axis=1)
+    assert float(horiz_n.max()) > 0.2, "normal export should carry horizontal root travel"
+
+    # Vertical bounce/jump is preserved and matches the non-in-place export.
+    vert_i = hips_i[:, 2] - hips_i[0, 2]
+    vert_n = hips_n[:, 2] - hips_n[0, 2]
+    assert float(vert_i.max()) > 0.3
+    np.testing.assert_allclose(vert_i, vert_n, atol=2e-3)
+
+    # Bone rotations (relative offsets from hips) are preserved in-place.
+    for bone in (cmap["left_uarm"], cmap["left_thigh"], cmap["right_uarm"]):
+        vn = np.array([np.array(dn["anim_heads"][t][bone]) - hips_n[t] for t in range(frames)])
+        vi = np.array([np.array(di["anim_heads"][t][bone]) - hips_i[t] for t in range(frames)])
+        np.testing.assert_allclose(vi, vn, atol=3e-3)
+
+
 def test_retarget_corrupt_blend_gives_clean_message(tmp_path: Path) -> None:
     blender = _blender_exe()
     corrupt = tmp_path / "broken.blend"
@@ -851,3 +995,80 @@ def test_retarget_corrupt_blend_gives_clean_message(tmp_path: Path) -> None:
     assert "broken.blend" in msg
     assert "Traceback" not in msg
     assert not out_fbx.exists()
+
+
+def test_retarget_simplify_reduces_keys_and_preserves_motion(tmp_path: Path) -> None:
+    blender = _blender_exe()
+    build_script = tmp_path / "build_char.py"
+    build_script.write_text(_BUILD_CHAR_SCRIPT, encoding="utf-8")
+    inspect_script = tmp_path / "inspect_rt.py"
+    inspect_script.write_text(_INSPECT_RETARGET_SCRIPT, encoding="utf-8")
+    bones_cfg, cmap = _build_char_bones("mixamo")
+    char_path = tmp_path / "simplify_hero.fbx"
+    _run_py(
+        blender,
+        build_script,
+        {
+            "bones": bones_cfg,
+            "hips": cmap["hips"],
+            "foot_l": cmap["left_foot"],
+            "foot_r": cmap["right_foot"],
+            "out_path": str(char_path),
+        },
+        tmp_path,
+        "build_simplify_hero",
+    )
+    frames = 40
+    bvh_path = _make_dance_or_jump_bvh(tmp_path, folder_name="shrunk_clip", frames=frames)
+    track = [
+        cmap["hips"],
+        cmap["left_uarm"],
+        cmap["left_farm"],
+        cmap["left_foot"],
+        cmap["left_thigh"],
+        cmap["right_foot"],
+    ]
+    results: dict[float, dict] = {}
+    for simplify in (0.0, 0.6):
+        out_fbx = tmp_path / f"retarget_simplify_{simplify}.fbx"
+        report = apply_to_character(bvh_path, char_path, out_fbx, blender, simplify=simplify)
+        assert report.simplify == pytest.approx(simplify)
+        if simplify > 0:
+            assert "keyframe reduction" in report.format_short().lower()
+        else:
+            assert "keyframe reduction" not in report.format_short().lower()
+        out_json = tmp_path / f"res_simplify_{simplify}.json"
+        _run_py(
+            blender,
+            inspect_script,
+            {
+                "fbx_path": str(out_fbx),
+                "frames": frames,
+                "track_bones": track,
+                "out_json": str(out_json),
+            },
+            tmp_path,
+            f"ins_simplify_{simplify}",
+        )
+        results[simplify] = json.loads(out_json.read_text(encoding="utf-8"))
+
+    default = results[0.0]
+    simple = results[0.6]
+    assert default["key_range"] == [1.0, float(frames)]
+    assert simple["key_range"] == [1.0, float(frames)]
+    assert default["key_counts"] and min(default["key_counts"]) == frames
+    assert sum(simple["key_counts"]) < 0.5 * sum(default["key_counts"])
+    max_err_m = max(
+        float(
+            np.linalg.norm(
+                np.array(simple["anim_heads"][t][bone]) - np.array(default["anim_heads"][t][bone])
+            )
+        )
+        for t in range(frames)
+        for bone in track
+    )
+    print(
+        f"\n[retarget simplify] default keys={sum(default['key_counts'])} "
+        f"simplified keys={sum(simple['key_counts'])} max_err={max_err_m * 1000:.2f} mm"
+    )
+    assert max_err_m < 0.02

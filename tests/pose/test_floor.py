@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from camera_flux.pose._floor import (
     LEFT_FOOT_JOINTS,
@@ -123,3 +124,42 @@ def test_floor_height_10min_linear_memory():
     assert peak < 200 * 1024 * 1024, f"peak memory {peak / 1024**2:.1f} MiB exceeded 200 MiB"
     assert elapsed < 5.0, f"took {elapsed:.2f}s"
     assert np.allclose(floor, drift, atol=1e-3)
+
+
+def test_abrupt_step_up_after_jump_is_not_flattened_as_floor_drift():
+    """Landing on a raised bank (~0.48 m) must stay elevated, not be pulled to the floor."""
+    fps = 30.0
+    t_count = 95  # about 3.2 s, like a jump clip that ends on the raised bank
+    jp = np.zeros((t_count, 77, 3), dtype=np.float64)
+    contact = np.zeros((t_count, 2), dtype=bool)
+    jump_start, jump_end = 55, 78
+    platform = 0.48
+
+    contact[:jump_start, :] = True
+    contact[jump_end:, :] = True
+    for j in LEFT_FOOT_JOINTS + RIGHT_FOOT_JOINTS:
+        offset = 0.0 if j in (71, 76) else 0.04
+        jp[:jump_start, j, 1] = offset
+        jp[jump_start:jump_end, j, 1] = 0.8 + offset
+        jp[jump_end:, j, 1] = platform + offset
+    root = jp[:, 0, :].copy()
+
+    jp_corr, root_corr, floor = remove_floor_drift(
+        jp, root, contact, fps, sigma_seconds=0.2, sole_clearance_m=0.008
+    )
+
+    assert np.max(np.abs(floor[:jump_start])) < 0.01
+    assert floor[jump_end:].max() < 0.12  # only slow drift allowed, not the 0.48 m bank
+    landing_sole = jp_corr[jump_end:, LEFT_FOOT_JOINTS + RIGHT_FOOT_JOINTS, 1].min(axis=-1)
+    assert np.median(landing_sole) > 0.36
+    assert np.allclose(root_corr[:, 1], jp_corr[:, 0, 1])
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0, -0.1])
+def test_floor_rejects_non_finite_or_non_positive_params(bad):
+    jp = np.zeros((4, 77, 3), dtype=np.float64)
+    contact = np.ones((4, 2), dtype=bool)
+    with pytest.raises(ValueError):
+        estimate_floor_height(jp, contact, fps=30.0, max_rise_m_s=bad)
+    with pytest.raises(ValueError):
+        estimate_floor_height(jp, contact, fps=bad)

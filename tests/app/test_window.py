@@ -84,7 +84,7 @@ def test_only_pythonw_is_restarted_with_a_hidden_console(monkeypatch, tmp_path, 
 def test_version():
     import camera_flux
 
-    assert camera_flux.__version__ == "0.4.0"
+    assert camera_flux.__version__ == "0.6.1"
 
 
 def test_visited_addresses_are_forgotten(tmp_path):

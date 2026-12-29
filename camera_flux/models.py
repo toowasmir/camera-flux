@@ -46,6 +46,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent
 _VITMATTE_PREFIX = "vitmatte-small/"
 _GEMX_PREFIX = "gem-x/"
 _FILL_PREFIX = "kimodo/"  # only for filling hidden parts
+_DEPTH_PREFIX = "depth-anything-v2-small/"
 
 # Human-readable model metadata for the graphical interface setup panel.
 _MODEL_GROUPS: tuple[tuple[str, str, str, str, bool], ...] = (
@@ -214,7 +215,9 @@ def _discover_manifests(package_root: Path | None = None) -> list[Path]:
     return sorted(root.glob("*/weights.json"))
 
 
-def _load_entries(manifest_paths: list[Path], *, vitmatte: bool, fill: bool = True) -> list[WeightEntry]:
+def _load_entries(
+    manifest_paths: list[Path], *, vitmatte: bool, fill: bool = True, depth: bool = False
+) -> list[WeightEntry]:
     entries: list[WeightEntry] = []
     seen_paths: set[str] = set()
     required_keys = ("path", "url", "sha256", "size", "licence")
@@ -259,11 +262,14 @@ def _load_entries(manifest_paths: list[Path], *, vitmatte: bool, fill: bool = Tr
 
             optional = bool(item.get("optional", False))
             is_vitmatte = rel_path.startswith(_VITMATTE_PREFIX)
+            is_depth = rel_path.startswith(_DEPTH_PREFIX)
             if is_vitmatte and not vitmatte:
+                continue
+            if is_depth and not depth:
                 continue
             if rel_path.startswith(_FILL_PREFIX) and not fill:
                 continue
-            if optional and not (vitmatte and is_vitmatte):
+            if optional and not ((vitmatte and is_vitmatte) or (depth and is_depth)):
                 continue
 
             if rel_path in seen_paths:
@@ -689,6 +695,7 @@ def ensure_weights(
     vitmatte: bool = False,
     assume_yes: bool = False,
     fill: bool = True,
+    depth: bool = False,
     on_stage_start: Callable[[], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
@@ -708,7 +715,7 @@ def ensure_weights(
             "Make sure the pose and matte modules are installed."
         )
 
-    entries = _load_entries(manifests, vitmatte=vitmatte, fill=fill)
+    entries = _load_entries(manifests, vitmatte=vitmatte, fill=fill, depth=depth)
     records = _load_verified(weights_dir)
     pending, records_changed = _find_missing(weights_dir, entries, records)
 

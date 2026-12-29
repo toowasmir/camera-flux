@@ -391,6 +391,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
 
         query = urllib.parse.parse_qs(parts.query)
+        params = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
         body = _CountingStream(self.rfile)
         app = self.srv.app_state
 
@@ -404,8 +405,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             except ValueError as exc:
                 status, resp = 400, {"error": str(exc)}
         elif parts.path == "/api/character":
+            preset = params.get("preset", ["blender"])[0].strip().lower()
+            if preset not in ("blender", "unity", "unreal"):
+                self._send_json(
+                    400, {"error": "Unknown export preset. Choose one of: blender, unity, unreal."}
+                )
+                return
+            raw_in_place = params.get("in_place", ["0"])[0].strip().lower()
+            if raw_in_place in ("1", "true", "yes"):
+                in_place = True
+            elif raw_in_place in ("0", "false", "no"):
+                in_place = False
+            else:
+                self._send_json(400, {"error": "Invalid in_place value. Use 1 or 0."})
+                return
             status, resp = app.start_character_retarget(
-                query.get("name", ["character.fbx"])[0], body, content_length
+                query.get("name", ["character.fbx"])[0], body, content_length, preset=preset, in_place=in_place
             )
         else:
             status, resp = 404, {"error": "Not found."}
@@ -452,6 +467,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             "/api/project/choose": lambda body: app.change_project("choose", body),
             "/api/project/redo": lambda body: app.change_project("redo", body),
             "/api/project/edits": lambda body: app.change_project("edits", body),
+            "/api/project/undo": lambda body: app.change_project("undo", body),
             "/api/queue/remove": lambda body: app.remove_waiting(body.get("id")),
         }
         action = routes.get(parts.path)

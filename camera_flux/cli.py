@@ -44,6 +44,8 @@ OUTPUT_FILENAMES = (
 )
 PROJECT_DIRNAME = ".project"
 AI_PROVIDERS = ("local", "chatgpt", "openai", "gemini", "claude")
+CHARACTER_EXTENSIONS = (".fbx", ".glb", ".gltf", ".vrm", ".blend")
+EXPORT_PRESETS = ("blender", "unity", "unreal")
 SHEETS_DIRNAME = "ai_sheets"
 _CAMERA_MODES = {"auto": "auto", "still": "static", "moving": "background"}
 # Conservative MJPG working-video estimate (bytes per pixel per frame) plus output headroom.
@@ -213,6 +215,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Use this scene.json instead of detecting the scene.",
     )
+    parser.add_argument(
+        "--depth-scene",
+        action="store_true",
+        default=False,
+        help="Also estimate 3D scene surfaces with the optional depth model.",
+    )
     parser.add_argument("--request", default=None, help="What should be different (needs --ai).")
     parser.add_argument(
         "--ai",
@@ -269,6 +277,42 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also write preview.mp4 and preview.json into .preview/ of the output folder.",
     )
+    parser.add_argument(
+        "--character",
+        type=Path,
+        default=None,
+        help="Also put the finished motion on your own rigged character (.fbx, .glb, .gltf, .vrm or .blend); needs Blender.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=EXPORT_PRESETS,
+        default="blender",
+        help="FBX export preset for --character: blender (default), unity or unreal.",
+    )
+    parser.add_argument(
+        "--loop",
+        action="store_true",
+        help="Seal the end of the motion into its start so it can repeat without a seam.",
+    )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Remove horizontal root travel so the character moves in place (keeps height and facing).",
+    )
+    parser.add_argument(
+        "--smooth",
+        nargs="?",
+        const=0.5,
+        default=None,
+        type=float,
+        help="Adaptive motion smoothing in [0.0, 1.0]; with no value: 0.5.",
+    )
+    parser.add_argument(
+        "--simplify",
+        type=float,
+        default=0.0,
+        help="Reduce FBX keyframes in [0.0, 1.0] (default: 0).",
+    )
     return parser
 
 
@@ -284,11 +328,14 @@ def _is_same_file(first: Path, second: Path) -> bool:
     return norm_first == norm_second
 
 
-def _check_inputs(args: argparse.Namespace) -> tuple[Path, Path]:
+def _input_paths(args: argparse.Namespace) -> tuple[Path, Path]:
+    """Check cheap input arguments and return ``(source, output_dir)`` without touching the disk."""
     from camera_flux.types import CameraFluxError
 
     if getattr(args, "scene", None) is not None and getattr(args, "no_scene", False):
         raise CameraFluxError("Use either --scene (a scene.json file) or --no-scene, not both.")
+    if getattr(args, "depth_scene", False) and getattr(args, "no_scene", False):
+        raise CameraFluxError("Use either --depth-scene or --no-scene, not both.")
     source = Path(args.video)
     if not source.exists():
         raise CameraFluxError(f"Input video not found: {source}. Check the path and try again.")
@@ -301,6 +348,12 @@ def _check_inputs(args: argparse.Namespace) -> tuple[Path, Path]:
         raise CameraFluxError(f"--duration must be a positive number of seconds, got {args.duration}.")
     if args.focal_mm is not None and (not math.isfinite(args.focal_mm) or args.focal_mm <= 0.0):
         raise CameraFluxError(f"--focal-mm must be a positive number, got {args.focal_mm}.")
+    smooth = getattr(args, "smooth", None)
+    if smooth is not None and (not math.isfinite(smooth) or not 0.0 <= smooth <= 1.0):
+        raise CameraFluxError(f"--smooth must be between 0.0 and 1.0, got {smooth}.")
+    simplify = getattr(args, "simplify", 0.0)
+    if simplify is not None and (not math.isfinite(simplify) or not 0.0 <= simplify <= 1.0):
+        raise CameraFluxError(f"--simplify must be between 0.0 and 1.0, got {simplify}.")
 
     output_dir = Path(args.output) if args.output is not None else Path("output") / source.stem
 
@@ -312,6 +365,13 @@ def _check_inputs(args: argparse.Namespace) -> tuple[Path, Path]:
                 "Choose a different output folder with -o so the input is not overwritten."
             )
 
+    return source, output_dir
+
+
+def _prepare_output_dir(output_dir: Path) -> None:
+    """Create the output folder and check that it is writable."""
+    from camera_flux.types import CameraFluxError
+
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         probe_fd, probe_name = tempfile.mkstemp(prefix=".write-test-", dir=output_dir)
@@ -322,6 +382,10 @@ def _check_inputs(args: argparse.Namespace) -> tuple[Path, Path]:
             f"Output folder is not writable: {output_dir} ({exc}). Choose another folder with -o."
         ) from exc
 
+
+def _check_inputs(args: argparse.Namespace) -> tuple[Path, Path]:
+    source, output_dir = _input_paths(args)
+    _prepare_output_dir(output_dir)
     return source, output_dir
 
 
@@ -814,12 +878,19 @@ def _warner(emitter: _JsonEmitter | None):
     return warn
 
 
-def _prepare_models(args: argparse.Namespace, output_dir: Path, video_info, emitter: _JsonEmitter | None):
+def _prepare_models(
+    args: argparse.Namespace,
+    output_dir: Path,
+    video_info,
+    emitter: _JsonEmitter | None,
+    *,
+    known_blender: Path | None = None,
+):
     """Find Blender, fetch what is missing and check the disk. Returns Blender's path or None."""
     import camera_flux.export as export
     import camera_flux.models as models
 
-    blender = export.find_blender(args.blender)
+    blender = known_blender if known_blender is not None else export.find_blender(args.blender)
     if blender is None:
         msg = (
             "Blender 4.5 or newer was not found. Skipping FBX export "
@@ -835,6 +906,8 @@ def _prepare_models(args: argparse.Namespace, output_dir: Path, video_info, emit
         "assume_yes": args.yes,
         "fill": not args.no_fill,
     }
+    if getattr(args, "depth_scene", False):
+        ensure_kwargs["depth"] = True
     if emitter is not None:
         ensure_kwargs["on_stage_start"] = lambda: emitter.stage(0)
         ensure_kwargs["on_progress"] = lambda d, t: emitter.progress(0, d, t, force=(d == t))
@@ -901,24 +974,75 @@ def _detect_scene(pose_result, ai_contacts, warn, *, keep_previous: bool = False
         return None
 
 
+def _add_shortcut_edits(plan, *, loop: bool, in_place: bool, smooth: float | None = None) -> None:
+    """Append --loop / --in-place / --smooth to an existing plan, once each."""
+    wants_smooth = smooth is not None and smooth > 0.0
+    if not (loop or in_place or wants_smooth):
+        return
+    from camera_flux import edit as edit_module
+
+    if loop and not any(isinstance(e, edit_module.Loop) for e in plan.edits):
+        plan.edits.append(edit_module.Loop())
+    if in_place and not any(isinstance(e, edit_module.InPlace) for e in plan.edits):
+        plan.edits.append(edit_module.InPlace("xz"))
+    if wants_smooth and not any(isinstance(e, edit_module.Smooth) for e in plan.edits):
+        plan.edits.append(edit_module.Smooth(amount=smooth, preserve_contacts=True))
+
+
+def _shortcut_edit_dicts(loop: bool, in_place: bool, smooth: float | None = None) -> list[dict]:
+    edits = []
+    if loop:
+        edits.append({"type": "loop", "blend_frames": None})
+    if in_place:
+        edits.append({"type": "in_place", "axes": "xz"})
+    if smooth is not None and smooth > 0.0:
+        edits.append({"type": "smooth", "amount": smooth, "preserve_contacts": True})
+    return edits
+
+
 def _make_plan(args: argparse.Namespace, provider, plan_data, clip, pose_result, output_dir: Path, emitter, warn):
     """The plan of the AI or of --plan, with its form as saved. ``(None, None)`` without one."""
     plan, saved_plan = None, None
+    from_plan = False
     motion = pose_result.motion
+    frames = len(motion.rotations)
+    wants_loop = bool(getattr(args, "loop", False))
+    wants_in_place = bool(getattr(args, "in_place", False))
+    smooth = getattr(args, "smooth", None)
+    wants_smooth = smooth is not None and smooth > 0.0
     if provider is not None:
         plan = _ask_ai(args, provider, clip, pose_result, output_dir, emitter, warn)
+        from_plan = plan is not None
     if plan is not None or plan_data is not None:
         try:
             from camera_flux import understand
 
             if plan is None:
-                plan = understand.plan_from_dict(plan_data, len(motion.rotations))
+                plan = understand.plan_from_dict(plan_data, frames)
+            from_plan = True
+            _add_shortcut_edits(plan, loop=wants_loop, in_place=wants_in_place, smooth=smooth)
             saved_plan = understand.plan_to_dict(plan)  # before anchoring adds its own notes
             understand.anchor(plan, motion)  # also replaces plan.contacts
         except Exception as exc:
             warn(f"The plan could not be used ({_log_failure(exc)}). Continuing without it.")
             plan = None
-    if plan is not None:
+            saved_plan = None
+            from_plan = False
+    if plan is None and (wants_loop or wants_in_place or wants_smooth):
+        try:
+            from camera_flux import understand
+
+            plan = understand.plan_from_dict(
+                {"summary": "", "contacts": [], "notes": [],
+                 "edits": _shortcut_edit_dicts(wants_loop, wants_in_place, smooth)},
+                frames,
+            )
+            saved_plan = understand.plan_to_dict(plan)
+        except Exception as exc:
+            warn(f"The changes could not be applied ({_log_failure(exc)}). Continuing without them.")
+            plan = None
+            saved_plan = None
+    if plan is not None and from_plan:
         if emitter is not None:
             emitter.emit(
                 {"event": "understood", "summary": str(plan.summary), "notes": [str(n) for n in plan.notes]}
@@ -1020,6 +1144,25 @@ def _estimate(args: argparse.Namespace, provider, plan_data, clip, work_dir: Pat
         updated = _detect_scene(pose_result, plan.contacts, warn, keep_previous=scene is not None)
         if updated is not None:
             scene = updated
+    if getattr(args, "depth_scene", False):
+        try:
+            from camera_flux import scene as scene_module
+
+            depth_scene = scene_module.estimate_depth_surfaces(
+                clip.path,
+                pose_result.motion,
+                pose_result.camera,
+                getattr(pose_result, "evidence", None),
+                weights_dir=_DEFAULT_WEIGHTS_DIR,
+                base_scene=scene,
+            )
+            if depth_scene is not None:
+                scene = depth_scene
+        except Exception as exc:
+            warn(
+                f"Depth scene geometry could not be estimated ({_log_failure(exc)}). "
+                "Continuing with the existing scene."
+            )
     layers = _make_layers(args, clip, pose_result, plan, warn)
     project, motion = _new_project(args, output_dir, clip, pose_result, layers, plan, scene, warn)
     _report_filled(layers, clip.fps, emitter)
@@ -1053,7 +1196,10 @@ def _write_edited(args, motion, camera, plan, project, output_dir, blender, writ
         state["edited_frames"] = len(edited.rotations)
         if blender is not None:
             edited_fbx = output_dir / "motion_edited.fbx"
-            export.write_fbx(edited, _camera_for_motion(camera, edited), edited_fbx, blender)
+            export.write_fbx(
+                edited, _camera_for_motion(camera, edited), edited_fbx, blender,
+                simplify=getattr(args, "simplify", 0.0),
+            )
             written.append(edited_fbx)
     except Exception as exc:
         warn(f"Your changes could not be applied ({_log_failure(exc)}). The unchanged motion files are complete.")
@@ -1114,7 +1260,10 @@ def _write_animation(
     if blender is not None:
         fbx_path = output_dir / "motion.fbx"
         try:
-            export.write_fbx(motion, pose_result.camera, fbx_path, blender)
+            export.write_fbx(
+                motion, pose_result.camera, fbx_path, blender,
+                simplify=getattr(args, "simplify", 0.0),
+            )
         except CameraFluxError as exc:
             fbx_error = str(exc)
             warn(f"FBX export failed ({fbx_error}). Continuing with actor matte.", to_stderr=True)
@@ -1142,6 +1291,193 @@ def _write_animation(
             _write_preview_motion(edited, pose_result.camera, clip, preview_dir / "edited.json", warn, scene=scene)
     _safe_write(f"      Done ({_format_elapsed(time.monotonic() - t0)})")
     return fbx_error
+
+
+def _strip_windows_prefix(value: str) -> str:
+    """Turn ``\\\\?\\C:\\...``, ``\\\\?\\UNC\\server\\...`` and ``\\\\.\\...`` into ordinary paths."""
+    lower = value.lower()
+    for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\", "//?/unc/", "//./unc/"):
+        if lower.startswith(prefix):
+            return "\\\\" + value[len(prefix):]
+    for prefix in ("\\\\?\\", "\\\\.\\", "//?/", "//./"):
+        if lower.startswith(prefix):
+            return value[len(prefix):]
+    return value
+
+
+def _unc_admin_to_drive(value: str) -> str | None:
+    """Map ``\\\\localhost\\C$\\...`` (and the PC's own name) to ``C:\\...``."""
+    if not value.startswith("\\\\"):
+        return None
+    parts = value[2:].split("\\")
+    if len(parts) < 2:
+        return None
+    host = parts[0].lower()
+    local_names = {"localhost", "127.0.0.1", "."}
+    computer = os.environ.get("COMPUTERNAME", "").lower()
+    if computer:
+        local_names.add(computer)
+    share = parts[1]
+    if host not in local_names or len(share) != 2 or not share[0].isalpha() or share[1] != "$":
+        return None
+    return f"{share[0]}:\\" + "\\".join(parts[2:])
+
+
+def _lexical_keys(path: Path) -> set[str]:
+    """Normalized absolute lexical spellings (no raw ``..`` forms), including local admin UNC → drive."""
+    text = os.fspath(path)
+    plain = _strip_windows_prefix(text)
+    variants = [plain]
+    for value in (text, plain):
+        try:
+            variants.append(_strip_windows_prefix(os.path.realpath(value)))
+        except (OSError, ValueError):
+            pass
+    keys: set[str] = set()
+    for value in variants:
+        try:
+            cleaned = os.path.normpath(os.path.abspath(_strip_windows_prefix(value)))
+        except (OSError, ValueError):
+            continue
+        keys.add(os.path.normcase(cleaned))
+        mapped = _unc_admin_to_drive(cleaned)
+        if mapped is not None:
+            keys.add(os.path.normcase(os.path.normpath(mapped)))
+    return keys
+
+
+def _stat_identity(path: Path) -> tuple[int, int] | None:
+    """The filesystem identity (volume/device, file id) following links and aliases."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    """Whether ``path`` is ``folder`` or lies below it (aliases, UNC, links, ``..`` and ``\\\\?\\`` aware)."""
+    for candidate in _lexical_keys(path):
+        for base in _lexical_keys(folder):
+            try:
+                if os.path.commonpath([candidate, base]) == base:
+                    return True
+            except ValueError:
+                pass
+
+    folder_id = _stat_identity(folder)
+    if folder_id is None:
+        return False
+    text = os.fspath(path)
+    resolved_paths: list[Path] = []
+    for value in (text, _strip_windows_prefix(text)):
+        try:
+            resolved = Path(_strip_windows_prefix(os.path.realpath(value)))
+        except (OSError, ValueError):
+            continue
+        if resolved not in resolved_paths:
+            resolved_paths.append(resolved)
+    for current in resolved_paths:
+        # The folder may be the path itself (existing or not) or any existing ancestor of it.
+        while True:
+            if _stat_identity(current) == folder_id:
+                return True
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+
+    # A folder that does not exist yet: compare the nearest existing ancestor identity plus the tail.
+    return False
+
+
+def _character_path(args: argparse.Namespace, output_dir: Path) -> Path | None:
+    """Check --character early, before any heavy work. Returns the path or None."""
+    from camera_flux.types import CameraFluxError
+
+    raw = getattr(args, "character", None)
+    if raw is None:
+        return None
+    path = Path(raw)
+    if not path.is_file():
+        # An extended-length path with ".." is not openable as written; try its resolved form.
+        resolved = Path(_strip_windows_prefix(os.path.realpath(os.fspath(path))))
+        if resolved.is_file():
+            path = resolved
+        else:
+            raise CameraFluxError(
+                f"Character file not found: {path}. "
+                "Pass a rigged character (.fbx, .glb, .gltf, .vrm or .blend) with --character."
+            )
+    if path.suffix.lower() not in CHARACTER_EXTENSIONS:
+        raise CameraFluxError(
+            f"Unsupported character format {path.suffix or '(none)'!r}: {path.name}. "
+            "Use .fbx, .glb, .gltf, .vrm or .blend."
+        )
+    if _is_inside(path, output_dir):
+        raise CameraFluxError(
+            f"The character file is inside the output folder ({path}). "
+            "The run writes and removes files there, so the original character could be overwritten or lost. "
+            "Move the character file to another folder and pass that path with --character."
+        )
+    return path
+
+
+def _unique_output_path(path: Path) -> Path:
+    """``path`` if free, otherwise ``stem (2).suffix``, ``(3)`` and so on."""
+    if not path.exists():
+        return path
+    counter = 2
+    while True:
+        candidate = path.parent / f"{path.stem} ({counter}){path.suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def _apply_character(
+    character: Path | None,
+    args: argparse.Namespace,
+    output_dir: Path,
+    written: list[Path],
+    blender: Path | None,
+    warn,
+) -> None:
+    """Put the finished motion on the user's character and write ``<name>_motion.fbx``."""
+    if character is None:
+        return
+    from camera_flux.retarget import apply_to_character
+    from camera_flux.types import CameraFluxError
+
+    edited_bvh = output_dir / "motion_edited.bvh"
+    motion_bvh = edited_bvh if edited_bvh in written else output_dir / "motion.bvh"
+    out_path = _unique_output_path(output_dir / f"{character.stem}_motion.fbx")
+    _safe_write("Putting the motion on your character...")
+    try:
+        report = apply_to_character(
+            motion_bvh,
+            character,
+            out_path,
+            blender,
+            preset=args.preset,
+            in_place=bool(args.in_place),
+            simplify=getattr(args, "simplify", 0.0),
+        )
+    except CameraFluxError as exc:
+        raise CameraFluxError(
+            f"The motion could not be put on your character ({exc}). The motion files are complete."
+        ) from exc
+    except Exception as exc:
+        raise CameraFluxError(
+            f"The motion could not be put on your character ({type(exc).__name__}: {exc}). "
+            "The motion files are complete."
+        ) from exc
+    written.append(out_path)
+    try:
+        if report is not None and hasattr(report, "format_short"):
+            _safe_write(report.format_short())
+    except Exception:
+        pass
 
 
 def _write_matte(args, clip, track, output_dir: Path, written, emitter, warn) -> None:
@@ -1262,9 +1598,24 @@ def _run_pipeline(
     _configure_offline_env()
     total_start = time.monotonic()
 
-    # Cheap checks first so avoidable errors fail immediately.
-    source, output_dir = _check_inputs(args)
+    # Cheap checks first so avoidable errors fail immediately and before the output folder is created.
+    source, output_dir = _input_paths(args)
     state["output_dir"] = output_dir
+
+    character = _character_path(args, output_dir)
+    character_blender = None
+    if character is not None:
+        import camera_flux.export as export
+        from camera_flux.types import CameraFluxError
+
+        character_blender = export.find_blender(args.blender)
+        if character_blender is None:
+            raise CameraFluxError(
+                "Blender 4.5 or newer is needed to put the motion on your character (--character), "
+                f"but it was not found. Install Blender (get it at {BLENDER_DOWNLOAD_URL}) or pass --blender <path>."
+            )
+
+    _prepare_output_dir(output_dir)
 
     if args.refiner == "vitmatte":
         warn(
@@ -1282,7 +1633,7 @@ def _run_pipeline(
 
     video_info = _probe_video(source)
     _check_gpu()
-    blender = _prepare_models(args, output_dir, video_info, emitter)
+    blender = _prepare_models(args, output_dir, video_info, emitter, known_blender=character_blender)
 
     written: list[Path] = []
     state["written"] = written
@@ -1296,6 +1647,7 @@ def _run_pipeline(
             args, clip, pose_result, motion, plan, saved_plan, project, scene, output_dir, blender, written,
             state, emitter, warn,
         )
+        _apply_character(character, args, output_dir, written, blender, warn)
         _write_matte(args, clip, pose_result.track, output_dir, written, emitter, warn)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
